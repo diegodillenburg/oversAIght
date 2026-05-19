@@ -757,18 +757,46 @@ impl App {
 
     /// Search ports 3000..=3999 for one that isn't already held by
     /// another session in this oversaight instance *and* can actually
-    /// be bound right now. Probe-bind-then-drop has a tiny race window
-    /// before the dev server claims the port — acceptable for a dev
-    /// tool, the worst-case is the runner failing to bind and we
-    /// notice via check_dev_exits.
+    /// be bound right now.
+    ///
+    /// `OVERSAIGHT_AUX_PORTS` (comma-separated env var) lists *other*
+    /// fixed ports the app uses in parallel — e.g. a log_agent on 9999.
+    /// For each candidate offset (port - 3000) we also probe `base +
+    /// offset` for every aux port; if any are already in use (say, by
+    /// an external `bin/dev` running outside oversaight), we skip that
+    /// offset entirely. Without this, oversaight would happily hand
+    /// out offset 0 even when the surrounding ecosystem is using it.
+    ///
+    /// Probe-bind-then-drop has a tiny race window before the dev
+    /// server claims the port — acceptable for a dev tool; worst case
+    /// the runner fails to bind and `check_dev_exits` surfaces it.
     fn find_free_port(&self) -> Option<u16> {
         let used: std::collections::HashSet<u16> = self
             .sessions
             .iter()
             .filter_map(|s| s.dev.as_ref().map(|d| d.port))
             .collect();
+
+        let aux_bases: Vec<u16> = std::env::var("OVERSAIGHT_AUX_PORTS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         for port in 3000u16..=3999 {
             if used.contains(&port) {
+                continue;
+            }
+            let offset = port - 3000;
+            // Every aux port at this offset must also be free —
+            // otherwise the app's secondary services would collide.
+            let aux_clear = aux_bases.iter().all(|&base| {
+                std::net::TcpListener::bind(("127.0.0.1", base + offset)).is_ok()
+            });
+            if !aux_clear {
                 continue;
             }
             if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
