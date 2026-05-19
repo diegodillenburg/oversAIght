@@ -644,10 +644,12 @@ impl App {
     }
 
     /// Open the F4 path prompt. Pre-fills with the focused session's
-    /// cwd (canonical path string), cursor at the end so the user can
-    /// either immediately Enter to spawn there, edit, or autocomplete.
+    /// cwd — shortened to `~/...` if it's inside $HOME — cursor at the
+    /// end. The user can immediately Enter to spawn there, edit, or
+    /// autocomplete. `expand_tilde` resolves `~` at confirm/autocomplete
+    /// time, so the short display doesn't break anything.
     fn enter_new_session_prompt(&mut self) {
-        let cwd = self.sessions[self.focused].cwd.display().to_string();
+        let cwd = shorten_home(&self.sessions[self.focused].cwd);
         // Ensure trailing slash so Tab autocompletes inside the dir
         // immediately, not against sibling names.
         let buffer = if cwd.ends_with('/') {
@@ -1132,7 +1134,7 @@ impl App {
             if let Some((kind, buffer, cursor, error)) = prompt_snapshot {
                 let frame_area = frame.area();
                 let modal_w =
-                    (((frame_area.width as u32) * 50 / 100) as u16).min(80);
+                    (((frame_area.width as u32) * 60 / 100) as u16).min(100);
                 let modal_h = if error.is_some() { 4 } else { 3 };
                 let modal = centered_rect(frame_area, modal_w, modal_h);
                 frame.render_widget(Clear, modal);
@@ -1528,6 +1530,26 @@ fn longest_common_prefix(strings: &[String]) -> String {
     prefix
 }
 
+/// Inverse of `expand_tilde`: if `path` is inside `$HOME`, return
+/// `~/relative/rest`; otherwise return the path as a string. Used to
+/// pre-fill the F4 prompt with a short, readable path rather than
+/// the full canonical one.
+fn shorten_home(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_pb = PathBuf::from(home);
+        if let Ok(rest) = path.strip_prefix(&home_pb) {
+            if rest.as_os_str().is_empty() {
+                return String::from("~");
+            }
+            // `Path::display` is for human-readable formatting; it's
+            // lossy on non-UTF-8 paths but those are vanishingly rare
+            // on Linux dev machines.
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
 /// Expand a leading `~` or `~/` to the user's home directory. Anything
 /// else is returned as-is. We only do this at the boundary (prompt
 /// confirm + autocomplete dir lookup) so the user's literal `~` shows
@@ -1633,8 +1655,12 @@ fn parse_startup() -> Result<Startup> {
             state.sessions.iter().filter(|s| s.cwd.is_dir()).collect();
         if !live.is_empty() {
             let cwds: Vec<PathBuf> = live.iter().map(|s| s.cwd.clone()).collect();
-            let resume_ids: Vec<Option<String>> =
-                live.iter().map(|s| s.claude_session_id.clone()).collect();
+            // Resume is intentionally disabled at startup — every session
+            // boots fresh even when we have a saved claude_session_id.
+            // We still *save* the ids (in case we flip this back on
+            // later) but we don't pass them to `claude --resume`.
+            // To re-enable: read `s.claude_session_id` instead of None.
+            let resume_ids: Vec<Option<String>> = vec![None; cwds.len()];
             let names: Vec<Option<String>> =
                 live.iter().map(|s| s.name.clone()).collect();
             return Ok(Startup {
