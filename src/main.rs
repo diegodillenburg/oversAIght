@@ -1,15 +1,25 @@
-// Day-1 milestone for oversaight:
-//   1. Open a PTY pair.
-//   2. Spawn `claude` attached to it.
-//   3. Feed the PTY's output bytes into a vt100 parser.
-//   4. Render that parser's screen with ratatui + tui-term every loop tick.
-//   5. Forward our terminal's keystrokes back into the PTY.
+// oversaight: a TUI multiplexer for Claude Code sessions.
 //
-// Exit with Ctrl-Q. Once this runs, we have a fully interactive Claude
-// session living inside our own TUI. Next milestones bolt sidebar/status
-// bar around it, then multiple sessions, then the hook receiver.
+// The loop:
+//   1. Open a PTY pair, spawn `claude` attached to it.
+//   2. Feed the PTY's output bytes into a vt100 parser.
+//   3. Render the parser's screen with ratatui + tui-term every tick.
+//   4. Forward our terminal's keystrokes back into the PTY.
+//
+// M1 (current) adds chrome around the terminal pane: a sidebar listing
+// sessions and a status bar showing cwd + git branch. Still one session.
+//
+// Exit with Ctrl-Q.
+
+// Sibling-file modules. `mod foo;` tells the compiler to look for either
+// `foo.rs` or `foo/mod.rs` in the same directory and pull it in as a child
+// module of this crate. Without the declaration, the file is invisible to
+// the rest of the crate.
+mod sidebar;
+mod status_bar;
 
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -21,7 +31,12 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout, Rect},
+    widgets::{Block, Borders},
+    Terminal,
+};
 use tui_term::widget::PseudoTerminal;
 
 // Why a struct instead of just inlining everything in `main`?
@@ -53,6 +68,12 @@ struct App {
     // Child handle so we can kill the process on exit. Without this,
     // `claude` would keep running detached after our TUI quits.
     child: Box<dyn portable_pty::Child + Send + Sync>,
+
+    // App-owned strings the status bar borrows from each frame. Keeping
+    // them on App (rather than recomputing inside draw) means a future
+    // refresh path has one canonical place to update.
+    cwd: PathBuf,
+    branch: Option<String>,
 }
 
 impl App {
@@ -65,10 +86,19 @@ impl App {
         execute!(stdout, EnterAlternateScreen)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
+        // The PTY must be sized to the *inner-of-border* terminal pane —
+        // not the whole frame, and not even the bordered rect — otherwise
+        // Claude renders into a grid that's wider/taller than the area we
+        // draw it into, clipping or overflowing.
+        //
+        // `terminal.size()` returns `Size` (just w×h); `compute_regions`
+        // wants a `Rect` (position + size). We wrap manually with origin
+        // at (0,0) since the host terminal's frame *is* (0,0)-anchored.
         let size = terminal.size()?;
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
         let pty_size = PtySize {
-            rows: size.height,
-            cols: size.width,
+            rows: regions.terminal_inner.height,
+            cols: regions.terminal_inner.width,
             pixel_width: 0,
             pixel_height: 0,
         };
@@ -76,6 +106,12 @@ impl App {
         // openpty returns a `PtyPair { master, slave }`. The slave is what
         // the child treats as its terminal; the master is what we read/write.
         let pty = native_pty_system().openpty(pty_size)?;
+
+        // Capture cwd once, here. `current_dir()` returns Result<PathBuf>;
+        // we propagate the error with `?`. We then borrow this PathBuf
+        // both for the child's cwd and to stash on App for the status bar.
+        let cwd = std::env::current_dir()?;
+        let branch = current_branch(&cwd);
 
         // `CommandBuilder` is portable-pty's std::process::Command analogue.
         // For day 1 we hardcode `claude` with no args; later we'll pass
@@ -87,7 +123,7 @@ impl App {
         // confusing when you launch it from a project directory. Env vars
         // *are* inherited by default, so we don't have to plumb those.
         let mut cmd = CommandBuilder::new("claude");
-        cmd.cwd(std::env::current_dir()?);
+        cmd.cwd(&cwd);
         let child = pty.slave.spawn_command(cmd)?;
 
         // Drop the slave handle in *our* process — the child still has it.
@@ -97,9 +133,10 @@ impl App {
 
         // The parser owns the virtual screen state. `0` is the scrollback
         // size; we'll plumb scrollback later when we add a "history" view.
+        // Same inner-rect dimensions as the PTY — these MUST agree.
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            size.height,
-            size.width,
+            regions.terminal_inner.height,
+            regions.terminal_inner.width,
             0,
         )));
 
@@ -141,6 +178,8 @@ impl App {
             master: pty.master,
             writer,
             child,
+            cwd,
+            branch,
         })
     }
 
@@ -176,31 +215,75 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
-        // Clone the Arc, not the parser. The closure passed to `terminal.draw`
-        // is `FnOnce`, and Rust's borrow checker won't let it capture `&self`
-        // mutably and the parser by reference at the same time. Cloning the
-        // Arc (cheap — it's a refcount bump) sidesteps the conflict.
+        // Same borrow-checker dance as before: clone the Arc, clone/borrow
+        // anything else the draw closure needs, then move into the closure.
+        // We cannot borrow `&self` inside `terminal.draw(...)` because the
+        // closure already holds `&mut self.terminal` for the call.
         let parser = Arc::clone(&self.parser);
+        let cwd_str = self.cwd.display().to_string();
+        // `as_deref()` is the idiomatic way to turn `&Option<String>` into
+        // `Option<&str>` — handy when a downstream API wants `Option<&str>`
+        // but we own the String.
+        let branch = self.branch.as_deref();
+
         self.terminal.draw(|frame| {
-            let area = frame.area();
+            let regions = compute_regions(frame.area());
+
+            // --- Sidebar ---
+            // One placeholder row for now. In M3 this becomes a slice of
+            // entries pulled from a SessionRegistry on App.
+            let sessions = [sidebar::SessionRow {
+                name: "claude",
+                status: sidebar::Status::Idle,
+            }];
+            frame.render_widget(
+                sidebar::Sidebar { sessions: &sessions },
+                regions.sidebar,
+            );
+
+            // --- Terminal pane ---
+            // Border chrome first, mirroring the sidebar. Render order
+            // matters: the block paints the border + clears the inner
+            // area, then the PseudoTerminal paints into the inner rect
+            // that compute_regions pre-computed for us.
+            frame.render_widget(
+                Block::default()
+                    .title(" claude ")
+                    .borders(Borders::ALL),
+                regions.terminal_outer,
+            );
             let parser = parser.lock().unwrap();
-            let widget = PseudoTerminal::new(parser.screen());
-            frame.render_widget(widget, area);
+            frame.render_widget(
+                PseudoTerminal::new(parser.screen()),
+                regions.terminal_inner,
+            );
+
+            // --- Status bar ---
+            frame.render_widget(
+                status_bar::StatusBar {
+                    cwd: &cwd_str,
+                    branch,
+                },
+                regions.status,
+            );
         })?;
         Ok(())
     }
 
-    /// Resize the PTY and parser if the host terminal changed size.
-    /// Cheap to call every tick — the comparison is the hot path.
+    /// Resize the PTY and parser to match the *inner* terminal pane rect,
+    /// not the whole frame. Cheap to call every tick — the comparison is
+    /// the hot path; the layout calc is O(few rects).
     fn sync_size(&mut self) -> Result<()> {
-        let area = self.terminal.size()?;
+        let size = self.terminal.size()?;
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        let inner = regions.terminal_inner;
         let mut parser = self.parser.lock().unwrap();
         let (rows, cols) = parser.screen().size();
-        if rows != area.height || cols != area.width {
-            parser.set_size(area.height, area.width);
+        if rows != inner.height || cols != inner.width {
+            parser.set_size(inner.height, inner.width);
             self.master.resize(PtySize {
-                rows: area.height,
-                cols: area.width,
+                rows: inner.height,
+                cols: inner.width,
                 pixel_width: 0,
                 pixel_height: 0,
             })?;
@@ -255,6 +338,89 @@ fn key_to_bytes(key: &KeyEvent) -> Vec<u8> {
         PageDown => b"\x1b[6~".to_vec(),
         Delete => b"\x1b[3~".to_vec(),
         _ => vec![],
+    }
+}
+
+/// The rectangles the UI lives in. We track two rects for the terminal pane:
+///   - `terminal_outer`: where the bordered `Block` chrome is drawn.
+///   - `terminal_inner`: where the actual Claude output renders.
+///
+/// Keeping both here means draw() and sync_size() share one source of truth
+/// for which rect is which — drift between them would mean a PTY sized
+/// differently than the widget that renders it (clipping / overflow).
+struct Regions {
+    sidebar: Rect,
+    terminal_outer: Rect,
+    terminal_inner: Rect,
+    status: Rect,
+}
+
+/// Split a frame into sidebar | terminal pane / status bar.
+///
+/// Two passes: vertical first (body + status row), then horizontal inside
+/// the body (sidebar + terminal). `Constraint::Length(N)` is a hard size,
+/// `Constraint::Min(N)` says "take everything left, at least N."
+///
+/// `Layout::split` returns `Rc<[Rect]>` in current ratatui — we index into
+/// it directly. A newer `.areas()` API destructures into a fixed-size
+/// array, but `.split()` is the broader-compat option for now.
+fn compute_regions(area: Rect) -> Regions {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    let body = vert[0];
+    let status = vert[1];
+
+    let horiz = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(24), Constraint::Min(20)])
+        .split(body);
+
+    let terminal_outer = horiz[1];
+    // A `Borders::ALL` block consumes 1 cell on each side. `saturating_sub`
+    // guards the (very rare) case where the host terminal is smaller than
+    // the border itself — better to render a degenerate 0×0 pane than panic.
+    let terminal_inner = Rect {
+        x: terminal_outer.x.saturating_add(1),
+        y: terminal_outer.y.saturating_add(1),
+        width: terminal_outer.width.saturating_sub(2),
+        height: terminal_outer.height.saturating_sub(2),
+    };
+
+    Regions {
+        sidebar: horiz[0],
+        terminal_outer,
+        terminal_inner,
+        status,
+    }
+}
+
+/// Best-effort current git branch for `cwd`. Returns None if `cwd` isn't
+/// inside a git repo, git isn't installed, or we're on a detached HEAD
+/// that `rev-parse --abbrev-ref` reports as "HEAD" (we treat that as
+/// unknown to keep the status bar honest — a follow-up can switch to
+/// `git symbolic-ref` or report the short SHA instead).
+fn current_branch(cwd: &Path) -> Option<String> {
+    // `Command::output()` returns Result; `.ok()?` turns Err into None and
+    // short-circuits. The whole function reads as "every step that can fail
+    // bails out cleanly to None" — a tidy use of `?` on an `Option`.
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // `from_utf8_lossy` substitutes U+FFFD for invalid bytes rather than
+    // erroring — git output is normally UTF-8, but lossy is the safer
+    // default for subprocess stdout we don't fully control.
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() || name == "HEAD" {
+        None
+    } else {
+        Some(name)
     }
 }
 
