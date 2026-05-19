@@ -19,7 +19,20 @@
 //   Alt+Left        cycle focus backward
 //   F2              kill focused session (press twice within 3s to confirm)
 //   F3              open lazygit scoped to the focused session's cwd
-//   F4              spawn a new session in the focused session's cwd
+//   F4              open a path prompt to spawn a new session
+//
+// Path-prompt keys (while prompt is open):
+//   Esc             cancel
+//   Enter           confirm + spawn
+//   Tab             autocomplete (dirs only, longest common prefix)
+//   Char            insert at cursor
+//   Backspace/Del   delete
+//   Left/Right      move cursor
+//   Home/End        cursor to start/end
+//   Ctrl-A/Ctrl-E   start/end (readline-style)
+//   Ctrl-U          clear buffer
+//   Ctrl-W          kill word (path segment back to last `/`)
+//   Ctrl-Q          still exits oversaight (escape hatch)
 // Shift+Tab is deliberately NOT intercepted — Claude uses it to cycle
 // modes, so it passes through to the focused session as BackTab.
 //
@@ -54,8 +67,9 @@ use crossterm::{
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
-    widgets::{Block, Borders},
+    layout::{Constraint, Direction, Layout, Position, Rect},
+    style::{Color, Style},
+    widgets::{Block, Borders, Paragraph},
     Terminal,
 };
 use tui_term::widget::PseudoTerminal;
@@ -271,6 +285,28 @@ fn name_from_cwd(cwd: &Path) -> String {
 }
 
 // ============================================================
+// PromptState (M7)
+// ============================================================
+
+/// State for the F4 path prompt. While `App.prompt` is `Some`, every
+/// key event is intercepted by `handle_prompt_key`; the status row is
+/// repurposed as an editable input line; the hardware cursor is shown
+/// at `cursor`. Esc cancels, Enter confirms (validate + spawn).
+struct PromptState {
+    /// The path being edited. Owned so we can mutate freely; rendered
+    /// into the status row each frame.
+    buffer: String,
+    /// Byte offset of the cursor into `buffer`. We keep it on char
+    /// boundaries — `prev_char_boundary` / `next_char_boundary` help
+    /// arrow keys + Backspace handle multi-byte chars correctly even
+    /// though our paths are typically ASCII.
+    cursor: usize,
+    /// Most recent validation error (e.g. "not a directory"). Cleared
+    /// on the next edit so the user knows their fix took.
+    error: Option<String>,
+}
+
+// ============================================================
 // App
 // ============================================================
 
@@ -312,6 +348,12 @@ struct App {
     /// `Instant::now() - when` against a 3s timeout: second F2 within
     /// the window confirms; anything else cancels.
     pending_kill: Option<Instant>,
+
+    // -- M7 path prompt --
+    /// `Some` while F4's modal path prompt is open. While Some, all
+    /// keystrokes are routed to the prompt; maybe_auto_focus is
+    /// suppressed; the status row renders the prompt instead.
+    prompt: Option<PromptState>,
 }
 
 impl App {
@@ -374,6 +416,7 @@ impl App {
             lazygit: None,
             hook_port,
             pending_kill: None,
+            prompt: None,
         })
     }
 
@@ -406,6 +449,16 @@ impl App {
                             return Ok(());
                         }
 
+                        // Path-prompt takeover: when F4's prompt is open,
+                        // every key (other than Ctrl-Q above) is consumed
+                        // by the line editor. Order matters — this comes
+                        // before the lazygit check since the prompt can't
+                        // coexist with lazygit anyway.
+                        if self.prompt.is_some() {
+                            self.handle_prompt_key(&key)?;
+                            continue;
+                        }
+
                         // Lazygit takeover: while a lazygit pane is open,
                         // every other key flows to it. No focus cycling,
                         // no F3 (it's already open) — just keystrokes
@@ -429,7 +482,7 @@ impl App {
                             continue;
                         }
                         if is_new_session_key(&key) {
-                            self.open_new_session()?;
+                            self.enter_prompt();
                             continue;
                         }
                         if is_kill_key(&key) {
@@ -531,12 +584,13 @@ impl App {
         Ok(())
     }
 
-    /// Spawn a new Claude session at the focused session's cwd. Becomes
-    /// the focused session immediately and clears any pending kill arm.
-    fn open_new_session(&mut self) -> Result<()> {
+    /// Spawn a new Claude session at the given cwd. Becomes the focused
+    /// session immediately and clears any pending kill arm. M7 changed
+    /// F4 to enter the path prompt instead of calling this directly —
+    /// `confirm_prompt` is now the caller after validation.
+    fn open_new_session_at(&mut self, cwd: PathBuf) -> Result<()> {
         let size = self.terminal.size()?;
         let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
-        let cwd = self.sessions[self.focused].cwd.clone();
         let name = name_from_cwd(&cwd);
         let uuid = next_session_id();
         let session = Session::spawn(
@@ -551,6 +605,157 @@ impl App {
         self.focused = self.sessions.len() - 1;
         self.pending_kill = None;
         self.save_state();
+        Ok(())
+    }
+
+    /// Open the F4 path prompt. Pre-fills with the focused session's
+    /// cwd (canonical path string), cursor at the end so the user can
+    /// either immediately Enter to spawn there, edit, or autocomplete.
+    fn enter_prompt(&mut self) {
+        let cwd = self.sessions[self.focused].cwd.display().to_string();
+        // Ensure trailing slash so Tab autocompletes inside the dir
+        // immediately, not against sibling names.
+        let buffer = if cwd.ends_with('/') {
+            cwd
+        } else {
+            format!("{}/", cwd)
+        };
+        let cursor = buffer.len();
+        self.prompt = Some(PromptState {
+            buffer,
+            cursor,
+            error: None,
+        });
+    }
+
+    /// Validate the prompt's buffer and spawn. On failure: keep the
+    /// prompt open and stash an error message; on success: drop the
+    /// prompt and spawn.
+    fn confirm_prompt(&mut self) -> Result<()> {
+        // Take the prompt out so we can fully consume the buffer without
+        // borrow gymnastics; if validation fails we put it back.
+        let Some(mut prompt) = self.prompt.take() else {
+            return Ok(());
+        };
+        let expanded = expand_tilde(&prompt.buffer);
+        match expanded.canonicalize() {
+            Ok(canonical) if canonical.is_dir() => {
+                self.open_new_session_at(canonical)?;
+                // self.prompt is already None from the take() above.
+            }
+            Ok(_) => {
+                prompt.error = Some(String::from("not a directory"));
+                self.prompt = Some(prompt);
+            }
+            Err(e) => {
+                prompt.error = Some(format!("{}", e));
+                self.prompt = Some(prompt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch a key event to the path prompt's mini line-editor.
+    /// Every key in this handler is *consumed* — nothing here flows
+    /// through to the focused session.
+    fn handle_prompt_key(&mut self, key: &KeyEvent) -> Result<()> {
+        // Clear any sticky error on the next edit-like input.
+        let edits = matches!(
+            key.code,
+            KeyCode::Char(_)
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Tab
+        );
+        if edits {
+            if let Some(p) = self.prompt.as_mut() {
+                p.error = None;
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.prompt = None;
+            }
+            KeyCode::Enter => {
+                self.confirm_prompt()?;
+            }
+            KeyCode::Tab => {
+                if let Some(p) = self.prompt.as_mut() {
+                    if let Some(completed) = autocomplete_path(&p.buffer) {
+                        p.buffer = completed;
+                        p.cursor = p.buffer.len();
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(p) = self.prompt.as_mut() {
+                    if p.cursor > 0 {
+                        let prev = prev_char_boundary(&p.buffer, p.cursor);
+                        p.buffer.replace_range(prev..p.cursor, "");
+                        p.cursor = prev;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(p) = self.prompt.as_mut() {
+                    if p.cursor < p.buffer.len() {
+                        let next = next_char_boundary(&p.buffer, p.cursor);
+                        p.buffer.replace_range(p.cursor..next, "");
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(p) = self.prompt.as_mut() {
+                    if p.cursor > 0 {
+                        p.cursor = prev_char_boundary(&p.buffer, p.cursor);
+                    }
+                }
+            }
+            KeyCode::Right => {
+                if let Some(p) = self.prompt.as_mut() {
+                    if p.cursor < p.buffer.len() {
+                        p.cursor = next_char_boundary(&p.buffer, p.cursor);
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.cursor = p.buffer.len();
+                }
+            }
+            KeyCode::Char(c) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if let Some(p) = self.prompt.as_mut() {
+                        match c {
+                            'a' => p.cursor = 0,
+                            'e' => p.cursor = p.buffer.len(),
+                            'u' => {
+                                p.buffer.clear();
+                                p.cursor = 0;
+                            }
+                            'w' => {
+                                // Path-segment kill-word: back to last `/`.
+                                // Familiar shell muscle-memory.
+                                let new_cursor = prev_word_boundary(&p.buffer, p.cursor);
+                                p.buffer.replace_range(new_cursor..p.cursor, "");
+                                p.cursor = new_cursor;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(p) = self.prompt.as_mut() {
+                    p.buffer.insert(p.cursor, c);
+                    p.cursor += c.len_utf8();
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -713,9 +918,9 @@ impl App {
     /// needs the user's input. That would yank them off something they
     /// were about to respond to.
     fn maybe_auto_focus(&mut self) {
-        // Suppressed while lazygit is up — we never want to yank the
-        // user out of a modal pane they intentionally opened.
-        if self.lazygit.is_some() {
+        // Suppressed while lazygit OR the path prompt is up — we never
+        // want to yank the user out of a modal they intentionally opened.
+        if self.lazygit.is_some() || self.prompt.is_some() {
             return;
         }
         // Threshold gate.
@@ -780,6 +985,13 @@ impl App {
         let banner: Option<String> = self
             .pending_kill
             .map(|_| format!(" kill {}? F2 to confirm  (any other key cancels) ", focused.name));
+        // M7 prompt state — when Some, the status row is overridden
+        // with the editable prompt line. We snapshot buffer/cursor/
+        // error here so the draw closure doesn't have to re-borrow self.
+        let prompt_snapshot: Option<(String, usize, Option<String>)> = self
+            .prompt
+            .as_ref()
+            .map(|p| (p.buffer.clone(), p.cursor, p.error.clone()));
         // When lazygit is up, it owns the terminal pane: render its
         // parser with a " lazygit " title instead of the session's.
         let (title, parser) = if let Some(lg) = &self.lazygit {
@@ -811,15 +1023,47 @@ impl App {
             );
 
             // --- Status bar ---
-            frame.render_widget(
-                status_bar::StatusBar {
-                    cwd: &cwd_str,
-                    branch,
-                    dirty,
-                    banner: banner.as_deref(),
-                },
-                regions.status,
-            );
+            // --- Status row ---
+            // Prompt takes precedence over the normal status bar; the
+            // banner (kill confirm) takes precedence over the dirty/
+            // branch render but yields to the prompt.
+            if let Some((buffer, cursor, error)) = prompt_snapshot {
+                let text = match &error {
+                    Some(err) => format!(" ▸ {}  ({})", buffer, err),
+                    None => format!(" ▸ {}", buffer),
+                };
+                let style = if error.is_some() {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                frame.render_widget(
+                    Paragraph::new(text).style(style),
+                    regions.status,
+                );
+                // Position the hardware cursor at the right column.
+                // " ▸ " is 3 cells (leading space + arrow + space).
+                // ratatui auto-shows the cursor for this frame because
+                // we called set_cursor_position; on prompt-less frames
+                // it stays hidden.
+                let chars_before = buffer[..cursor].chars().count();
+                let cursor_x =
+                    regions.status.x.saturating_add(3 + chars_before as u16);
+                frame.set_cursor_position(Position {
+                    x: cursor_x,
+                    y: regions.status.y,
+                });
+            } else {
+                frame.render_widget(
+                    status_bar::StatusBar {
+                        cwd: &cwd_str,
+                        branch,
+                        dirty,
+                        banner: banner.as_deref(),
+                    },
+                    regions.status,
+                );
+            }
         })?;
         Ok(())
     }
@@ -1016,6 +1260,154 @@ fn current_branch(cwd: &Path) -> Option<String> {
         None
     } else {
         Some(name)
+    }
+}
+
+// ============================================================
+// M7 path-prompt helpers
+// ============================================================
+
+/// Tab autocomplete for the F4 path prompt. Treats the buffer as a
+/// path; splits at the last `/` into a dir-part and a name-prefix;
+/// lists directories inside the dir-part that start with the prefix.
+///
+/// Behavior:
+///   - exactly one match → returns `dir/match/` (single trailing slash
+///     so the next Tab descends into that dir).
+///   - several matches → returns `dir/<longest common prefix>` so the
+///     user can keep typing.
+///   - zero matches or no progress → returns None; caller leaves the
+///     buffer untouched.
+///
+/// Note: we only consider *directories*. Files aren't valid cwds for
+/// a Claude session.
+fn autocomplete_path(buffer: &str) -> Option<String> {
+    // Split at the last slash. If there's no slash, treat the whole
+    // buffer as a name-prefix against the current dir.
+    let (dir_str, prefix) = match buffer.rfind('/') {
+        None => (".".to_string(), buffer.to_string()),
+        Some(idx) => (buffer[..=idx].to_string(), buffer[idx + 1..].to_string()),
+    };
+
+    // Tilde-expand before hitting the filesystem.
+    let dir_path = expand_tilde(&dir_str);
+
+    // Collect matching directory names. `flatten` drops Err entries
+    // (unreadable dirs); we treat those as "skip" rather than fail.
+    let entries: Vec<String> = std::fs::read_dir(&dir_path)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) {
+                return None;
+            }
+            let is_dir = e
+                .metadata()
+                .ok()
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            is_dir.then_some(name)
+        })
+        .collect();
+
+    match entries.len() {
+        0 => None,
+        1 => Some(format!("{}{}/", dir_str, entries[0])),
+        _ => {
+            let lcp = longest_common_prefix(&entries);
+            // Only return if Tab made progress; otherwise let the user
+            // know (by no-op) that they need to type more to disambiguate.
+            if lcp.len() > prefix.len() {
+                Some(format!("{}{}", dir_str, lcp))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Char-wise longest common prefix. Used by `autocomplete_path` when
+/// multiple completions exist. Walks the first string, popping its
+/// tail until it's a prefix of every other string. O(n·m) but n and
+/// m are both small (≤ a few hundred dir entries × short names).
+fn longest_common_prefix(strings: &[String]) -> String {
+    if strings.is_empty() {
+        return String::new();
+    }
+    let mut prefix = strings[0].clone();
+    for s in &strings[1..] {
+        while !s.starts_with(&prefix) {
+            prefix.pop();
+            if prefix.is_empty() {
+                return prefix;
+            }
+        }
+    }
+    prefix
+}
+
+/// Expand a leading `~` or `~/` to the user's home directory. Anything
+/// else is returned as-is. We only do this at the boundary (prompt
+/// confirm + autocomplete dir lookup) so the user's literal `~` shows
+/// in the prompt while they're editing.
+fn expand_tilde(s: &str) -> PathBuf {
+    if s == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(s)
+}
+
+/// Step `cursor` back to the previous char boundary in `s`. Returns
+/// 0 if already at the start. Lets Backspace/Left work on multi-byte
+/// UTF-8 chars without slicing into the middle of one (which would
+/// panic in `String::remove`).
+fn prev_char_boundary(s: &str, cursor: usize) -> usize {
+    if cursor == 0 {
+        return 0;
+    }
+    let mut i = cursor - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Step `cursor` forward to the next char boundary in `s`. Returns
+/// `s.len()` if already at the end.
+fn next_char_boundary(s: &str, cursor: usize) -> usize {
+    let len = s.len();
+    if cursor >= len {
+        return len;
+    }
+    let mut i = cursor + 1;
+    while i < len && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Find the start of the "word" preceding `cursor` for Ctrl-W. For
+/// our purposes (path editing), a word is a path segment: we step
+/// back past any trailing `/` and then to the previous `/`.
+///
+/// Examples:
+///   "/home/foo/bar"  cursor=13 → 10  ("bar" deleted, leaves "/home/foo/")
+///   "/home/foo/"     cursor=10 →  6  ("foo/" deleted, leaves "/home/")
+///   "foo"            cursor=3  →  0  ("foo" deleted, leaves "")
+fn prev_word_boundary(s: &str, cursor: usize) -> usize {
+    let head = &s[..cursor];
+    let trimmed = head.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(idx) => idx + 1,
+        None => 0,
     }
 }
 

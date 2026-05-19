@@ -23,7 +23,7 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [x] **M5 — Worktree awareness.** Session knows cwd / branch / dirty state; lazygit popover (F3) scoped to the focused session's cwd.
 - [x] **M6 — Lifecycle.** Create (F4) / kill (F2, with confirm) / resume sessions in-app; persist cwds + last focus + claude session ids across restarts at `~/.cache/oversaight/state.json`.
 - [ ] **M7 — Polish.** Backlog of small UX & safety fixes:
-  - **F4 path prompt.** Replace the "spawn at focused cwd" shortcut with a modal input pre-filled with that cwd. User can edit; `Tab` autocompletes against the filesystem (longest-common-prefix + list on ambiguity); `Enter` spawns; `Esc` cancels.
+  - [x] **F4 path prompt.** Modal input pre-filled with the focused session's cwd; full line-editor (Backspace/Del/arrows/Home/End/Ctrl-A/E/U/W); `Tab` autocompletes to longest common dir prefix; `Enter` validates (tilde-expand + canonicalize + is_dir) and spawns; `Esc` cancels. _(Match-list-on-ambiguity is still future polish.)_
   - **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
   - **Mid-turn cyan.** Hook `PreToolUse`/`PostToolUse` so the yellow NeedsInput dot doesn't persist through the rest of the turn after permission approval.
   - **Dead-resume detection.** Shortly after spawn, check whether `claude --resume <id>` exited immediately (stale id); on failure, retry as a fresh spawn.
