@@ -303,21 +303,26 @@ fn name_from_cwd(cwd: &Path) -> String {
 
 /// What this prompt is for. The buffer/cursor/error machinery is the
 /// same in every case; only the *title*, *Tab behavior*, and *Enter
-/// behavior* differ. Adding a new prompt (e.g. "switch cwd of focused
-/// session") is two match arms + a confirm branch.
-#[derive(Clone, Copy)]
+/// behavior* differ. We dropped `Copy` so variants can carry data
+/// (NewSessionName needs a PathBuf for the previously-validated cwd).
+#[derive(Clone)]
 enum PromptKind {
-    /// F4: validate buffer as a directory path and spawn a new session.
-    /// Tab autocompletes against the filesystem.
+    /// F4 step 1: validate buffer as a directory path and chain to
+    /// NewSessionName. Tab autocompletes against the filesystem.
     NewSession,
+    /// F4 step 2: optional name input. Blank → defaults to the auto-
+    /// generated session uuid (`s1`, `s2`, …). Tab is a no-op.
+    /// The cwd carries the canonicalized path from step 1.
+    NewSessionName { cwd: PathBuf },
     /// F2: trim buffer and rename the focused session. Tab is a no-op.
     RenameSession,
 }
 
 impl PromptKind {
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             PromptKind::NewSession => " Spawn new session ",
+            PromptKind::NewSessionName { .. } => " Name session ",
             PromptKind::RenameSession => " Rename session ",
         }
     }
@@ -631,15 +636,18 @@ impl App {
         Ok(())
     }
 
-    /// Spawn a new Claude session at the given cwd. Becomes the focused
-    /// session immediately and clears any pending kill arm. M7 changed
-    /// F4 to enter the path prompt instead of calling this directly —
-    /// `confirm_prompt` is now the caller after validation.
-    fn open_new_session_at(&mut self, cwd: PathBuf) -> Result<()> {
+    /// Spawn a new Claude session at the given cwd, using `name_opt`
+    /// (trimmed) or the auto-generated uuid as the display name.
+    /// Becomes focused immediately and clears any pending kill arm.
+    fn open_new_session_at(&mut self, cwd: PathBuf, name_opt: Option<String>) -> Result<()> {
         let size = self.terminal.size()?;
         let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
-        let name = name_from_cwd(&cwd);
         let uuid = next_session_id();
+        // `name_opt.unwrap_or_else(|| uuid.clone())` is the canonical
+        // way to "use this value, or compute a default lazily". The
+        // closure form (`unwrap_or_else`) skips the clone when the
+        // user actually supplied a name.
+        let name = name_opt.unwrap_or_else(|| uuid.clone());
         let session = Session::spawn(
             name,
             cwd,
@@ -693,19 +701,30 @@ impl App {
 
     /// Validate the prompt's buffer and perform the kind-specific
     /// action. On failure: keep the prompt open and stash an error;
-    /// on success: drop the prompt.
+    /// on success: either drop the prompt, or chain into the next
+    /// prompt step (NewSession → NewSessionName).
     fn confirm_prompt(&mut self) -> Result<()> {
         // Take the prompt out so we can fully consume the buffer without
         // borrow gymnastics; if validation fails we put it back.
         let Some(mut prompt) = self.prompt.take() else {
             return Ok(());
         };
-        match prompt.kind {
+        // Match by reference so `prompt.buffer`/`prompt.error` remain
+        // accessible — moving out of `prompt.kind` would partially
+        // move the struct and complicate putting it back.
+        match &prompt.kind {
             PromptKind::NewSession => {
                 let expanded = expand_tilde(&prompt.buffer);
                 match expanded.canonicalize() {
                     Ok(canonical) if canonical.is_dir() => {
-                        self.open_new_session_at(canonical)?;
+                        // Chain into the optional-name prompt instead
+                        // of spawning yet. Carry the validated cwd.
+                        self.prompt = Some(PromptState {
+                            kind: PromptKind::NewSessionName { cwd: canonical },
+                            buffer: String::new(),
+                            cursor: 0,
+                            error: None,
+                        });
                     }
                     Ok(_) => {
                         prompt.error = Some(String::from("not a directory"));
@@ -716,6 +735,19 @@ impl App {
                         self.prompt = Some(prompt);
                     }
                 }
+            }
+            PromptKind::NewSessionName { cwd } => {
+                // Blank → use the auto uuid; otherwise the user's
+                // trimmed input. No validation can fail here — a
+                // blank input is the documented default.
+                let cwd = cwd.clone();
+                let trimmed = prompt.buffer.trim();
+                let name_opt = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                self.open_new_session_at(cwd, name_opt)?;
             }
             PromptKind::RenameSession => {
                 let new_name = prompt.buffer.trim().to_string();
@@ -1082,7 +1114,7 @@ impl App {
         let prompt_snapshot: Option<(PromptKind, String, usize, Option<String>)> = self
             .prompt
             .as_ref()
-            .map(|p| (p.kind, p.buffer.clone(), p.cursor, p.error.clone()));
+            .map(|p| (p.kind.clone(), p.buffer.clone(), p.cursor, p.error.clone()));
         // When lazygit is up, it owns the terminal pane: render its
         // parser with a " lazygit " title instead of the session's.
         let (title, parser) = if let Some(lg) = &self.lazygit {
