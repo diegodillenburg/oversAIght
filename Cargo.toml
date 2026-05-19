@@ -1,4 +1,4 @@
-# oversaight: TUI multiplexer for Claude Code sessions.
+# oversaight: a TUI multiplexer for Claude Code sessions.
 [package]
 name = "oversaight"
 version = "0.1.0"
