@@ -1624,9 +1624,13 @@ struct Startup {
 }
 
 /// Resolution priority:
-///   1. Positional CLI args (explicit override; no resume).
-///   2. `~/.cache/oversaight/state.json` (restore prior layout).
-///   3. Single session at `current_dir()` (true cold start).
+///   1. Positional CLI args (explicit override).
+///   2. Single session at `current_dir()` (the default).
+///
+/// State.json is still *written* on changes so a future "restore last
+/// layout" flag is one branch away — but it's no longer auto-loaded.
+/// The user asked for plain "spawn here" behavior to avoid surprise on
+/// `oversaight` invoked from unrelated cwds.
 fn parse_startup() -> Result<Startup> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
@@ -1645,31 +1649,6 @@ fn parse_startup() -> Result<Startup> {
             names: vec![None; n],
             last_focused: 0,
         });
-    }
-
-    if let Some(state) = state::load() {
-        // Filter out sessions whose cwd no longer exists — better to
-        // silently shrink than to refuse to start because the user
-        // deleted a project directory.
-        let live: Vec<&state::PersistedSession> =
-            state.sessions.iter().filter(|s| s.cwd.is_dir()).collect();
-        if !live.is_empty() {
-            let cwds: Vec<PathBuf> = live.iter().map(|s| s.cwd.clone()).collect();
-            // Resume is intentionally disabled at startup — every session
-            // boots fresh even when we have a saved claude_session_id.
-            // We still *save* the ids (in case we flip this back on
-            // later) but we don't pass them to `claude --resume`.
-            // To re-enable: read `s.claude_session_id` instead of None.
-            let resume_ids: Vec<Option<String>> = vec![None; cwds.len()];
-            let names: Vec<Option<String>> =
-                live.iter().map(|s| s.name.clone()).collect();
-            return Ok(Startup {
-                cwds,
-                resume_ids,
-                names,
-                last_focused: state.last_focused,
-            });
-        }
     }
 
     Ok(Startup {

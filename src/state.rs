@@ -50,6 +50,12 @@ pub fn state_path() -> Option<PathBuf> {
 /// Best-effort load. Any failure (missing file, invalid JSON, missing
 /// fields) returns `None` — we treat it as "no prior state" rather
 /// than erroring out and refusing to start.
+///
+/// Currently unused — startup deliberately ignores prior state so
+/// `oversaight` in a random cwd doesn't pop unrelated sessions back
+/// up. Kept around so the "restore layout" feature is a one-line
+/// re-wire away.
+#[allow(dead_code)]
 pub fn load() -> Option<PersistedState> {
     let path = state_path()?;
     let bytes = std::fs::read(&path).ok()?;
