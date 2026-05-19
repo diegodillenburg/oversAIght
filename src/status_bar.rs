@@ -21,10 +21,30 @@ pub struct StatusBar<'a> {
     /// suffix after the branch when true. We only show it when `branch`
     /// is `Some` — a dirty marker without a branch context would be noise.
     pub dirty: bool,
+    /// When `Some`, the status bar replaces its normal render with a
+    /// high-contrast banner — used by M6 for the F2 kill confirmation
+    /// ("kill <name>? F2 to confirm"). Any future ephemeral state
+    /// (errors, hints) can borrow the same channel.
+    pub banner: Option<&'a str>,
 }
 
 impl<'a> Widget for StatusBar<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        // Banner overrides everything else when present — it's the
+        // signal we most need the user to see.
+        if let Some(text) = self.banner {
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    text,
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
+                ),
+            ]))
+            .style(Style::default().bg(Color::Yellow))
+            .render(area, buf);
+            return;
+        }
+
         // Build the spans imperatively. A more functional `chain`/`collect`
         // shape works too; this is just easier to scan.
         let mut spans = vec![

@@ -17,16 +17,23 @@
 //   Ctrl-Q          exit
 //   Tab             cycle focus forward
 //   Alt+Left        cycle focus backward
+//   F2              kill focused session (press twice within 3s to confirm)
 //   F3              open lazygit scoped to the focused session's cwd
+//   F4              spawn a new session in the focused session's cwd
 // Shift+Tab is deliberately NOT intercepted — Claude uses it to cycle
 // modes, so it passes through to the focused session as BackTab.
 //
 // While lazygit is up: every key (except Ctrl-Q) goes to lazygit;
 // focus cycling and auto-focus are suppressed. Close lazygit with its
 // own `q` to return to the normal pane.
+//
+// State persistence: `~/.cache/oversaight/state.json` stores cwds,
+// last focus, and Claude session ids. On startup with no positional
+// args, oversaight resumes from this. Pass cwds explicitly to bypass.
 
 mod hook_server;
 mod sidebar;
+mod state;
 mod status_bar;
 
 use std::collections::VecDeque;
@@ -79,6 +86,10 @@ struct Session {
     /// Working tree has uncommitted changes (per `git status --porcelain`).
     /// Refreshed on focus change and after lazygit exits.
     dirty: bool,
+    /// Claude's internal session id, learned from the first hook event
+    /// for this session. Persisted to state.json so a future oversaight
+    /// run can `claude --resume <id>` to pick up where we left off.
+    claude_session_id: Option<String>,
 }
 
 impl Session {
@@ -91,6 +102,7 @@ impl Session {
         uuid: String,
         hook_port: u16,
         inner: Rect,
+        resume_id: Option<&str>,
     ) -> Result<Self> {
         let branch = current_branch(&cwd);
         let dirty = is_dirty(&cwd);
@@ -107,6 +119,13 @@ impl Session {
         cmd.cwd(&cwd);
         cmd.env("OVERSAIGHT_PORT", hook_port.to_string());
         cmd.env("OVERSAIGHT_SESSION", &uuid);
+        // Resume by Claude session id if we have one. If the id is
+        // stale (e.g., transcript was deleted), claude prints an error
+        // and exits — the user can F2 to kill the dead session.
+        if let Some(id) = resume_id {
+            cmd.arg("--resume");
+            cmd.arg(id);
+        }
         let child = pty.slave.spawn_command(cmd)?;
         drop(pty.slave);
 
@@ -146,6 +165,10 @@ impl Session {
             status: sidebar::Status::Idle,
             pinged: false,
             dirty,
+            // We accept resume_id eagerly here so we know it from frame 1.
+            // If it was None at spawn time, drain_events will fill it in
+            // when the first hook event arrives.
+            claude_session_id: resume_id.map(|s| s.to_string()),
         })
     }
 }
@@ -280,13 +303,36 @@ struct App {
     /// in the background. Replaces normal session rendering until
     /// the user closes lazygit via its own `q`.
     lazygit: Option<LazygitPane>,
+
+    // -- M6 lifecycle --
+    /// Hook server port — stashed so F4 (spawn new session) can pass it
+    /// to fresh Sessions without us having to rebind.
+    hook_port: u16,
+    /// `Some(when)` while a kill confirmation is armed. We compare
+    /// `Instant::now() - when` against a 3s timeout: second F2 within
+    /// the window confirms; anything else cancels.
+    pending_kill: Option<Instant>,
 }
 
 impl App {
-    fn new(cwds: Vec<PathBuf>) -> Result<Self> {
+    /// `cwds` and `resume_ids` are parallel slices; resume_ids[i]
+    /// is the claude session id to --resume for cwds[i], or None for
+    /// a fresh spawn.
+    fn new(
+        cwds: Vec<PathBuf>,
+        resume_ids: Vec<Option<String>>,
+        last_focused: usize,
+    ) -> Result<Self> {
         if cwds.is_empty() {
             return Err(anyhow!("no session cwds provided"));
         }
+        // We accept a mismatch in lengths defensively — if state.json
+        // gets out of sync somehow, pad with None rather than panic.
+        let resume_ids = if resume_ids.len() == cwds.len() {
+            resume_ids
+        } else {
+            cwds.iter().map(|_| None).collect()
+        };
 
         enable_raw_mode()?;
         let mut stdout = io::stdout();
@@ -301,7 +347,7 @@ impl App {
         let hook_port = hook_server::spawn(event_tx)?;
 
         let mut sessions = Vec::with_capacity(cwds.len());
-        for cwd in cwds {
+        for (cwd, resume_id) in cwds.into_iter().zip(resume_ids.into_iter()) {
             let name = name_from_cwd(&cwd);
             let uuid = next_session_id();
             sessions.push(Session::spawn(
@@ -310,22 +356,36 @@ impl App {
                 uuid,
                 hook_port,
                 regions.terminal_inner,
+                resume_id.as_deref(),
             )?);
         }
+
+        // Clamp last_focused to a valid index — stale state could point
+        // past the current session count.
+        let focused = last_focused.min(sessions.len().saturating_sub(1));
 
         Ok(Self {
             terminal,
             sessions,
-            focused: 0,
+            focused,
             event_rx,
             last_input_at: Instant::now(),
             attention_queue: VecDeque::new(),
             lazygit: None,
+            hook_port,
+            pending_kill: None,
         })
     }
 
     fn run(&mut self) -> Result<()> {
         loop {
+            // Expire stale kill-confirm arms so the banner doesn't hang
+            // around forever after the user wanders off mid-confirm.
+            if let Some(when) = self.pending_kill {
+                if when.elapsed() > Duration::from_secs(3) {
+                    self.pending_kill = None;
+                }
+            }
             self.drain_events();
             self.check_lazygit_exit();
             self.maybe_auto_focus();
@@ -367,6 +427,31 @@ impl App {
                         if is_lazygit_key(&key) {
                             self.open_lazygit()?;
                             continue;
+                        }
+                        if is_new_session_key(&key) {
+                            self.open_new_session()?;
+                            continue;
+                        }
+                        if is_kill_key(&key) {
+                            // First press arms; second press within 3s
+                            // confirms. Stale arms (> 3s) get cleared and
+                            // this press re-arms fresh.
+                            let stale = self
+                                .pending_kill
+                                .map(|when| when.elapsed() > Duration::from_secs(3))
+                                .unwrap_or(true);
+                            if !stale {
+                                self.kill_focused_session()?;
+                                self.pending_kill = None;
+                            } else {
+                                self.pending_kill = Some(Instant::now());
+                            }
+                            continue;
+                        }
+                        // Any non-kill key during arming cancels the arm
+                        // (but the key still gets processed below).
+                        if self.pending_kill.is_some() {
+                            self.pending_kill = None;
                         }
                         // Check focus shortcuts BEFORE forwarding to the
                         // child. Tab would otherwise be encoded as `\t`
@@ -446,6 +531,97 @@ impl App {
         Ok(())
     }
 
+    /// Spawn a new Claude session at the focused session's cwd. Becomes
+    /// the focused session immediately and clears any pending kill arm.
+    fn open_new_session(&mut self) -> Result<()> {
+        let size = self.terminal.size()?;
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        let cwd = self.sessions[self.focused].cwd.clone();
+        let name = name_from_cwd(&cwd);
+        let uuid = next_session_id();
+        let session = Session::spawn(
+            name,
+            cwd,
+            uuid,
+            self.hook_port,
+            regions.terminal_inner,
+            None,
+        )?;
+        self.sessions.push(session);
+        self.focused = self.sessions.len() - 1;
+        self.pending_kill = None;
+        self.save_state();
+        Ok(())
+    }
+
+    /// Kill the focused session. Refuses if it's the only one (would
+    /// leave the UI empty — better to Ctrl-Q out). Remaps the attention
+    /// queue and lazygit pane's `for_session` to account for the
+    /// shifted indices.
+    fn kill_focused_session(&mut self) -> Result<()> {
+        if self.sessions.len() <= 1 {
+            return Ok(());
+        }
+        let removed = self.focused;
+        let mut s = self.sessions.remove(removed);
+        let _ = s.child.kill();
+
+        // After removing `removed`:
+        //   - any index > removed shifts down by 1
+        //   - any index == removed becomes invalid (must drop)
+        let remap = |idx: usize| -> Option<usize> {
+            use std::cmp::Ordering;
+            match idx.cmp(&removed) {
+                Ordering::Less => Some(idx),
+                Ordering::Equal => None,
+                Ordering::Greater => Some(idx - 1),
+            }
+        };
+
+        // Remap attention queue. `mem::take` + collect is a common
+        // pattern when you need to transform a collection while
+        // borrowing self mutably — avoids the "can't borrow twice" trap.
+        let old_queue: VecDeque<usize> = std::mem::take(&mut self.attention_queue);
+        self.attention_queue = old_queue.into_iter().filter_map(remap).collect();
+
+        // Remap lazygit's for_session if it pointed past the removal.
+        // (It can't equal `removed` here: while lazygit is up the user
+        // can't even hit F2 in this code path — we route everything to
+        // lazygit. But defensive remap is cheap.)
+        if let Some(lg) = self.lazygit.as_mut() {
+            if let Some(new_idx) = remap(lg.for_session) {
+                lg.for_session = new_idx;
+            }
+        }
+
+        // Adjust focused: prefer staying at the same slot (now showing
+        // the next session) unless we were at the end.
+        if self.focused >= self.sessions.len() {
+            self.focused = self.sessions.len() - 1;
+        }
+
+        self.save_state();
+        Ok(())
+    }
+
+    /// Build the persisted snapshot and write it. Best-effort —
+    /// failures here are logged into oblivion (no log infra yet) and
+    /// shouldn't block the user.
+    fn save_state(&self) {
+        let snapshot = state::PersistedState {
+            last_focused: self.focused,
+            sessions: self
+                .sessions
+                .iter()
+                .map(|s| state::PersistedSession {
+                    cwd: s.cwd.clone(),
+                    claude_session_id: s.claude_session_id.clone(),
+                })
+                .collect(),
+        };
+        let _ = state::save(&snapshot);
+    }
+
     /// If the lazygit pane's reader thread signaled exit, drop the pane
     /// and refresh the underlying session's dirty flag (commits made
     /// inside lazygit would otherwise leave the marker stale).
@@ -500,6 +676,17 @@ impl App {
                 _ => prev,
             };
             self.sessions[idx].status = new_status;
+
+            // M6: learn Claude's own session id the first time we hear
+            // about it. We save state immediately so a crash between
+            // now and graceful shutdown still preserves resumability.
+            if self.sessions[idx].claude_session_id.is_none() {
+                let claude_id = inbound.event.session_id.clone();
+                if !claude_id.is_empty() {
+                    self.sessions[idx].claude_session_id = Some(claude_id);
+                    self.save_state();
+                }
+            }
             // Only flag a ping if the user *isn't* already looking at
             // this session — otherwise the marker would be visual noise.
             if idx != self.focused {
@@ -587,6 +774,12 @@ impl App {
         let cwd_str = focused.cwd.display().to_string();
         let branch = focused.branch.as_deref();
         let dirty = focused.dirty;
+        // Kill-confirm banner. Owned String here; we hand a borrowed
+        // &str to the widget via `as_deref()` after the closure
+        // captures it.
+        let banner: Option<String> = self
+            .pending_kill
+            .map(|_| format!(" kill {}? F2 to confirm  (any other key cancels) ", focused.name));
         // When lazygit is up, it owns the terminal pane: render its
         // parser with a " lazygit " title instead of the session's.
         let (title, parser) = if let Some(lg) = &self.lazygit {
@@ -623,6 +816,7 @@ impl App {
                     cwd: &cwd_str,
                     branch,
                     dirty,
+                    banner: banner.as_deref(),
                 },
                 regions.status,
             );
@@ -669,6 +863,9 @@ impl App {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        // Persist before killing — once we kill, last_focused is the
+        // most useful thing we can hand to the next launch.
+        self.save_state();
         // Kill the lazygit child first if one's running — otherwise it
         // can linger as an orphan attached to the host terminal once we
         // tear down raw mode.
@@ -706,6 +903,14 @@ fn is_focus_prev(key: &KeyEvent) -> bool {
 
 fn is_lazygit_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(3)
+}
+
+fn is_kill_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(2)
+}
+
+fn is_new_session_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(4)
 }
 
 /// Translate a crossterm `KeyEvent` into the byte sequence a terminal
@@ -814,29 +1019,65 @@ fn current_branch(cwd: &Path) -> Option<String> {
     }
 }
 
-/// Positional args = session cwds. No args → single session in
-/// `current_dir()`. Each arg must be a directory; non-dirs are a hard
-/// error rather than a silent skip — better to fail loudly than to
-/// start with fewer sessions than the user asked for.
-fn parse_session_cwds() -> Result<Vec<PathBuf>> {
+/// What we figured out at boot — parallel `cwds`/`resume_ids` plus the
+/// last focused index to restore.
+struct Startup {
+    cwds: Vec<PathBuf>,
+    resume_ids: Vec<Option<String>>,
+    last_focused: usize,
+}
+
+/// Resolution priority:
+///   1. Positional CLI args (explicit override; no resume).
+///   2. `~/.cache/oversaight/state.json` (restore prior layout).
+///   3. Single session at `current_dir()` (true cold start).
+fn parse_startup() -> Result<Startup> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        return Ok(vec![std::env::current_dir()?]);
-    }
-    let mut cwds = Vec::with_capacity(args.len());
-    for s in args {
-        let p = PathBuf::from(&s);
-        if !p.is_dir() {
-            anyhow::bail!("not a directory: {}", p.display());
+    if !args.is_empty() {
+        let mut cwds = Vec::with_capacity(args.len());
+        for s in args {
+            let p = PathBuf::from(&s);
+            if !p.is_dir() {
+                anyhow::bail!("not a directory: {}", p.display());
+            }
+            cwds.push(p.canonicalize()?);
         }
-        cwds.push(p.canonicalize()?);
+        let resume_ids = vec![None; cwds.len()];
+        return Ok(Startup {
+            cwds,
+            resume_ids,
+            last_focused: 0,
+        });
     }
-    Ok(cwds)
+
+    if let Some(state) = state::load() {
+        // Filter out sessions whose cwd no longer exists — better to
+        // silently shrink than to refuse to start because the user
+        // deleted a project directory.
+        let live: Vec<&state::PersistedSession> =
+            state.sessions.iter().filter(|s| s.cwd.is_dir()).collect();
+        if !live.is_empty() {
+            let cwds: Vec<PathBuf> = live.iter().map(|s| s.cwd.clone()).collect();
+            let resume_ids: Vec<Option<String>> =
+                live.iter().map(|s| s.claude_session_id.clone()).collect();
+            return Ok(Startup {
+                cwds,
+                resume_ids,
+                last_focused: state.last_focused,
+            });
+        }
+    }
+
+    Ok(Startup {
+        cwds: vec![std::env::current_dir()?],
+        resume_ids: vec![None],
+        last_focused: 0,
+    })
 }
 
 fn main() -> Result<()> {
-    let cwds = parse_session_cwds()?;
-    let mut app = App::new(cwds)?;
+    let startup = parse_startup()?;
+    let mut app = App::new(startup.cwds, startup.resume_ids, startup.last_focused)?;
     let result = app.run();
     app.cleanup()?;
     result
