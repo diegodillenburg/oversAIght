@@ -20,7 +20,9 @@
 //   F2              rename focused session (modal prompt)
 //   F3              open lazygit scoped to the focused session's cwd
 //   F4              open a path prompt to spawn a new session
-//   F5              kill focused session (press twice within 3s to confirm)
+//   F5              toggle the dev runner (`bin/dev` / `npm run dev`)
+//                   for the focused session and open the URL in a browser
+//   F6              kill focused session (press twice within 3s to confirm)
 //
 // Path-prompt keys (while prompt is open):
 //   Esc             cancel
@@ -110,6 +112,11 @@ struct Session {
     /// repo root and is operating there. The display path / git queries
     /// use `effective_cwd()` which folds this in.
     worktree_name: Option<String>,
+    /// M9: when `Some`, a `bin/dev`-style runner is running for this
+    /// session. Reset by `check_dev_exits` when the process tree dies
+    /// (either user-triggered via F5 toggle, or because the dev server
+    /// crashed on its own).
+    dev: Option<DevRun>,
 }
 
 impl Session {
@@ -228,7 +235,40 @@ impl Session {
             // when the first hook event arrives.
             claude_session_id: resume_id.map(|s| s.to_string()),
             worktree_name,
+            dev: None,
         })
+    }
+}
+
+// ============================================================
+// DevRun (M9)
+// ============================================================
+
+/// A running dev stack (Foreman / `bin/dev` / `npm run dev` / etc.) for
+/// one session. We own the `Child` so `try_wait()` works on each tick;
+/// since we spawned with `process_group(0)`, the child is the leader of
+/// its own process group, and we kill the *whole tree* via the libc
+/// `kill(-pgid, SIGTERM)` trick (negative pid = process group).
+struct DevRun {
+    /// Owned child handle. `child.id()` is the pgid (we set
+    /// `process_group(0)`).
+    child: std::process::Child,
+    /// TCP port we allocated for this stack (passed as `PORT` env).
+    port: u16,
+    /// Display label for the status bar / log message — e.g. "bin/dev",
+    /// "npm run dev". Not used for anything else.
+    #[allow(dead_code)]
+    label: String,
+    /// Where the runner's stdout + stderr are tee'd to. Stored so a
+    /// future sidebar redesign can surface it for `tail -f`; not yet
+    /// rendered anywhere.
+    #[allow(dead_code)]
+    log_path: PathBuf,
+}
+
+impl DevRun {
+    fn pgid(&self) -> i32 {
+        self.child.id() as i32
     }
 }
 
@@ -518,6 +558,7 @@ impl App {
             }
             self.drain_events();
             self.check_lazygit_exit();
+            self.check_dev_exits();
             self.maybe_auto_focus();
             self.draw()?;
             self.sync_size()?;
@@ -574,6 +615,13 @@ impl App {
                         }
                         if is_rename_key(&key) {
                             self.enter_rename_prompt();
+                            continue;
+                        }
+                        if is_dev_key(&key) {
+                            // M9: toggle the dev runner for the focused
+                            // session. Errors are swallowed for now —
+                            // future polish surfaces them in a banner.
+                            let _ = self.toggle_dev();
                             continue;
                         }
                         if is_kill_key(&key) {
@@ -664,6 +712,122 @@ impl App {
         let dirty = is_dirty(&effective);
         self.sessions[idx].branch = branch;
         self.sessions[idx].dirty = dirty;
+    }
+
+    // ---- M9 dev runner ----
+
+    /// F5: toggle the dev runner for the focused session. If already
+    /// running, SIGTERM the process group (check_dev_exits will clear
+    /// the field once it actually dies). If not, detect a runner,
+    /// allocate a port, spawn, open the URL.
+    fn toggle_dev(&mut self) -> Result<()> {
+        let idx = self.focused;
+        if self.sessions[idx].dev.is_some() {
+            self.kill_dev(idx);
+        } else {
+            self.spawn_dev_for(idx)?;
+        }
+        Ok(())
+    }
+
+    /// Search ports 3000..=3999 for one that isn't already held by
+    /// another session in this oversaight instance *and* can actually
+    /// be bound right now. Probe-bind-then-drop has a tiny race window
+    /// before the dev server claims the port — acceptable for a dev
+    /// tool, the worst-case is the runner failing to bind and we
+    /// notice via check_dev_exits.
+    fn find_free_port(&self) -> Option<u16> {
+        let used: std::collections::HashSet<u16> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.dev.as_ref().map(|d| d.port))
+            .collect();
+        for port in 3000u16..=3999 {
+            if used.contains(&port) {
+                continue;
+            }
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    fn spawn_dev_for(&mut self, idx: usize) -> Result<()> {
+        let cwd = self.sessions[idx].effective_cwd();
+        let Some((argv, label)) = detect_runner(&cwd) else {
+            // No runner detected — silent no-op for now. Future polish
+            // could flash a "no dev runner found" banner.
+            return Ok(());
+        };
+        let Some(port) = self.find_free_port() else {
+            return Ok(());
+        };
+
+        let log_path = PathBuf::from(format!(
+            "/tmp/oversaight-{}-dev.log",
+            self.sessions[idx].uuid
+        ));
+        let log_file = std::fs::File::create(&log_path)?;
+        // Clone the file handle so stdout and stderr can each own one;
+        // closing one doesn't close the other (separate FDs at OS level).
+        let log_file_err = log_file.try_clone()?;
+
+        // `process_group(0)` puts the child in a *new* process group
+        // with pgid == its own pid. That's exactly what we need to
+        // kill -- the whole Foreman tree later (via libc::kill on
+        // -pgid). Spawned detached: stdin null, stdout/stderr to log.
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new(&argv[0]);
+        if argv.len() > 1 {
+            cmd.args(&argv[1..]);
+        }
+        cmd.current_dir(&cwd);
+        cmd.env("PORT", port.to_string());
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(log_file);
+        cmd.stderr(log_file_err);
+        cmd.process_group(0);
+
+        let child = cmd.spawn()?;
+        self.sessions[idx].dev = Some(DevRun {
+            child,
+            port,
+            label,
+            log_path,
+        });
+
+        // Fire-and-forget browser open. If it fails (e.g. headless WSL
+        // without wslu), the user can still hit the URL manually.
+        open_url(&format!("http://localhost:{}", port));
+        Ok(())
+    }
+
+    /// SIGTERM the dev process group; do not clear the field. The
+    /// next tick's `check_dev_exits` notices the exit and clears.
+    fn kill_dev(&mut self, idx: usize) {
+        if let Some(dev) = self.sessions[idx].dev.as_ref() {
+            let pgid = dev.pgid();
+            // Negative pid = process group. `unsafe` because it's an
+            // FFI call; semantically safe — kill with our own child's
+            // pgid won't reach anyone else's process tree.
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+    }
+
+    /// Each tick: drop any DevRun whose child has exited. Catches both
+    /// user-triggered kills (kill_dev → SIGTERM → process exits) and
+    /// crashes (server bailed on its own).
+    fn check_dev_exits(&mut self) {
+        for session in &mut self.sessions {
+            if let Some(dev) = session.dev.as_mut() {
+                if matches!(dev.child.try_wait(), Ok(Some(_))) {
+                    session.dev = None;
+                }
+            }
+        }
     }
 
     /// Spawn a lazygit child scoped to the focused session's cwd. No-op
@@ -942,6 +1106,16 @@ impl App {
         }
         let removed = self.focused;
         let mut s = self.sessions.remove(removed);
+        // Kill any dev runner attached to the session being removed —
+        // otherwise it'd outlive its owner. The session is fully owned
+        // here so we touch s.dev directly rather than going through
+        // kill_dev (which expects a session index).
+        if let Some(dev) = s.dev.as_ref() {
+            let pgid = dev.pgid();
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
         let _ = s.child.kill();
 
         // After removing `removed`:
@@ -1167,12 +1341,13 @@ impl App {
         let cwd_str = shorten_home(&focused.effective_cwd());
         let branch = focused.branch.as_deref();
         let dirty = focused.dirty;
+        let dev_port = focused.dev.as_ref().map(|d| d.port);
         // Kill-confirm banner. Owned String here; we hand a borrowed
         // &str to the widget via `as_deref()` after the closure
         // captures it.
         let banner: Option<String> = self
             .pending_kill
-            .map(|_| format!(" kill {}? F5 to confirm  (any other key cancels) ", focused.name));
+            .map(|_| format!(" kill {}? F6 to confirm  (any other key cancels) ", focused.name));
         // M7 prompt state — when Some, we render a centered modal over
         // the rest of the UI. Snapshot here so the draw closure doesn't
         // need to re-borrow self while it already borrows terminal mutably.
@@ -1219,6 +1394,7 @@ impl App {
                     branch,
                     dirty,
                     banner: banner.as_deref(),
+                    dev_port,
                 },
                 regions.status,
             );
@@ -1348,6 +1524,15 @@ impl App {
             let _ = lg.child.kill();
         }
         for s in &mut self.sessions {
+            // M9: nuke any running dev tree before killing claude.
+            // The Foreman/`bin/dev` tree is detached from us, so it
+            // would otherwise outlive the session.
+            if let Some(dev) = s.dev.as_ref() {
+                let pgid = dev.pgid();
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
             let _ = s.child.kill();
         }
         disable_raw_mode()?;
@@ -1388,8 +1573,12 @@ fn is_new_session_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(4)
 }
 
-fn is_kill_key(key: &KeyEvent) -> bool {
+fn is_dev_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(5)
+}
+
+fn is_kill_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(6)
 }
 
 /// Translate a crossterm `KeyEvent` into the byte sequence a terminal
@@ -1494,6 +1683,9 @@ fn key_hints_line() -> ratatui::text::Line<'static> {
         Span::raw(" new"),
         Span::raw(sep),
         Span::styled("F5", key),
+        Span::raw(" dev"),
+        Span::raw(sep),
+        Span::styled("F6", key),
         Span::raw(" kill"),
         Span::raw(sep),
         Span::styled("Tab", key),
@@ -1740,6 +1932,82 @@ fn next_char_boundary(s: &str, cursor: usize) -> usize {
         i += 1;
     }
     i
+}
+
+// ============================================================
+// M9 dev-runner helpers
+// ============================================================
+
+/// Detect what to run as the "dev stack" in `cwd`. Returns the argv
+/// vector and a short human label. We check, in priority order:
+///   1. `./bin/dev` (Rails Foreman convention).
+///   2. `package.json` with a `scripts.dev` entry → `yarn dev` if
+///      `yarn.lock` is present, else `npm run dev`.
+/// `None` means we didn't find anything; the F5 toggle becomes a no-op.
+fn detect_runner(cwd: &Path) -> Option<(Vec<String>, String)> {
+    let bin_dev = cwd.join("bin/dev");
+    if let Ok(meta) = std::fs::metadata(&bin_dev) {
+        // Executable bit on any of u/g/o is enough — Rails projects
+        // always set 0755 on bin/* so this matches.
+        use std::os::unix::fs::PermissionsExt;
+        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+            return Some((
+                vec![bin_dev.to_string_lossy().into_owned()],
+                "bin/dev".to_string(),
+            ));
+        }
+    }
+
+    let pkg = cwd.join("package.json");
+    if pkg.exists() {
+        if let Ok(text) = std::fs::read_to_string(&pkg) {
+            // Use the JSON parser we already pull in for hooks rather
+            // than a brittle substring search — avoids false positives
+            // from "dev" appearing inside a comment or unrelated field.
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if val
+                    .get("scripts")
+                    .and_then(|s| s.get("dev"))
+                    .is_some()
+                {
+                    let runner = if cwd.join("yarn.lock").exists() {
+                        "yarn"
+                    } else {
+                        "npm"
+                    };
+                    let label = if runner == "yarn" {
+                        "yarn dev".to_string()
+                    } else {
+                        "npm run dev".to_string()
+                    };
+                    let argv = if runner == "yarn" {
+                        vec!["yarn".to_string(), "dev".to_string()]
+                    } else {
+                        vec!["npm".to_string(), "run".to_string(), "dev".to_string()]
+                    };
+                    return Some((argv, label));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort "open this URL in the user's browser" — tries `wslview`
+/// (WSL via the wslu package) then `xdg-open`. Spawned detached; if
+/// neither exists we silently do nothing and the user can still copy
+/// the URL out of the status bar.
+fn open_url(url: &str) {
+    for cmd in ["wslview", "xdg-open"] {
+        let attempt = std::process::Command::new(cmd)
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if attempt.is_ok() {
+            return;
+        }
+    }
 }
 
 /// Find the start of the "word" preceding `cursor` for Ctrl-W. For

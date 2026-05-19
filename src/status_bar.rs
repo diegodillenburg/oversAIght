@@ -26,6 +26,9 @@ pub struct StatusBar<'a> {
     /// ("kill <name>? F2 to confirm"). Any future ephemeral state
     /// (errors, hints) can borrow the same channel.
     pub banner: Option<&'a str>,
+    /// M9 dev runner: when `Some(N)`, a dev stack is alive on port N
+    /// for the focused session. Rendered as a green chip "dev:N".
+    pub dev_port: Option<u16>,
 }
 
 impl<'a> Widget for StatusBar<'a> {
@@ -60,6 +63,13 @@ impl<'a> Widget for StatusBar<'a> {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled("•", Style::default().fg(Color::Yellow)));
             }
+        }
+        if let Some(port) = self.dev_port {
+            spans.push(Span::raw("  ·  "));
+            spans.push(Span::styled(
+                format!("dev:{}", port),
+                Style::default().fg(Color::Green),
+            ));
         }
 
         Paragraph::new(Line::from(spans))

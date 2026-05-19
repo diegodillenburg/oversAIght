@@ -38,3 +38,9 @@ vt100 = "0.15"
 # `serde_json` is the concrete JSON implementation.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Direct libc bindings — only used for `kill(-pgid, SIGTERM)` to take
+# down a Foreman-style process tree spawned by the M9 dev runner. The
+# std library doesn't expose process-group signaling and we don't need
+# the rest of `nix`, so the smaller `libc` crate is the right hammer.
+libc = "0.2"
