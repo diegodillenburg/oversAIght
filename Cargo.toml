@@ -31,3 +31,9 @@ tui-term = "0.2"
 # ANSI/VT100 parser. Feed it bytes from the PTY; ask it for the current
 # screen state. Stateful — owns the cursor, scrollback, attributes, etc.
 vt100 = "0.15"
+
+# JSON (de)serialization for hook payloads. `serde` is the de-facto trait
+# layer; `derive` gives us `#[derive(Deserialize)]` on plain structs.
+# `serde_json` is the concrete JSON implementation.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

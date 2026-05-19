@@ -15,11 +15,13 @@
 // `foo.rs` or `foo/mod.rs` in the same directory and pull it in as a child
 // module of this crate. Without the declaration, the file is invisible to
 // the rest of the crate.
+mod hook_server;
 mod sidebar;
 mod status_bar;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -74,6 +76,15 @@ struct App {
     // refresh path has one canonical place to update.
     cwd: PathBuf,
     branch: Option<String>,
+
+    // Current Claude state, driven by hook events. Reads happen in draw;
+    // writes happen in the main loop after draining `event_rx`.
+    status: sidebar::Status,
+
+    // The hook server publishes parsed events on this channel. We `try_recv`
+    // each tick. Receiver is !Sync but that's fine — only the main thread
+    // ever reads it.
+    event_rx: mpsc::Receiver<hook_server::HookEvent>,
 }
 
 impl App {
@@ -113,6 +124,12 @@ impl App {
         let cwd = std::env::current_dir()?;
         let branch = current_branch(&cwd);
 
+        // Start the hook server BEFORE spawning claude so we have a port
+        // to advertise. The server runs in its own thread and publishes
+        // parsed events on `event_rx`.
+        let (event_tx, event_rx) = mpsc::channel();
+        let hook_port = hook_server::spawn(event_tx)?;
+
         // `CommandBuilder` is portable-pty's std::process::Command analogue.
         // For day 1 we hardcode `claude` with no args; later we'll pass
         // --resume, --cwd, env vars, etc., per-session.
@@ -122,8 +139,12 @@ impl App {
         // whatever `claude`'s default cwd is (usually $HOME), which is
         // confusing when you launch it from a project directory. Env vars
         // *are* inherited by default, so we don't have to plumb those.
+        //
+        // `OVERSAIGHT_PORT` is read by the hook command the user adds to
+        // `~/.claude/settings.json` — see HOOKS.md.
         let mut cmd = CommandBuilder::new("claude");
         cmd.cwd(&cwd);
+        cmd.env("OVERSAIGHT_PORT", hook_port.to_string());
         let child = pty.slave.spawn_command(cmd)?;
 
         // Drop the slave handle in *our* process — the child still has it.
@@ -180,11 +201,17 @@ impl App {
             child,
             cwd,
             branch,
+            // Initial status: claude has just spawned but hasn't done
+            // anything yet, so "Idle" is the honest default. The first
+            // UserPromptSubmit will flip us to Working.
+            status: sidebar::Status::Idle,
+            event_rx,
         })
     }
 
     fn run(&mut self) -> Result<()> {
         loop {
+            self.drain_events();
             self.draw()?;
             self.sync_size()?;
 
@@ -214,6 +241,28 @@ impl App {
         }
     }
 
+    /// Drain all pending hook events and fold them into `self.status`.
+    /// `try_recv` returns immediately whether or not events are queued,
+    /// so this is cheap to call every tick. We process events in order;
+    /// if multiple events arrive between draws, the last one wins.
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.status = match event.hook_event_name.as_str() {
+                // Notification fires both for permission prompts and
+                // end-of-turn idle waits. Both demand the user's
+                // attention; one status is fine for M2.
+                "Notification" => sidebar::Status::NeedsInput,
+                // Stop = Claude finished its turn. Anything queued after
+                // this becomes Working again on the next UserPromptSubmit.
+                "Stop" => sidebar::Status::Idle,
+                // UserPromptSubmit = user just sent a prompt; Claude is
+                // about to process it.
+                "UserPromptSubmit" => sidebar::Status::Working,
+                _ => self.status,
+            };
+        }
+    }
+
     fn draw(&mut self) -> Result<()> {
         // Same borrow-checker dance as before: clone the Arc, clone/borrow
         // anything else the draw closure needs, then move into the closure.
@@ -225,6 +274,9 @@ impl App {
         // `Option<&str>` — handy when a downstream API wants `Option<&str>`
         // but we own the String.
         let branch = self.branch.as_deref();
+        // Status is Copy, so we just copy it into the closure. No clone(),
+        // no lock.
+        let status = self.status;
 
         self.terminal.draw(|frame| {
             let regions = compute_regions(frame.area());
@@ -234,7 +286,7 @@ impl App {
             // entries pulled from a SessionRegistry on App.
             let sessions = [sidebar::SessionRow {
                 name: "claude",
-                status: sidebar::Status::Idle,
+                status,
             }];
             frame.render_widget(
                 sidebar::Sidebar { sessions: &sessions },
