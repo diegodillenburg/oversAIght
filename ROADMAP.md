@@ -18,6 +18,6 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [x] **M0 — Day-1 PTY render.** One Claude session spawned, rendered, interactive. Ctrl-Q exits cleanly.
 - [x] **M1 — Layout chrome.** Sidebar + status bar around the terminal pane. Still single-session.
 - [x] **M2 — Hook receiver.** Local server consumes Claude hook payloads; session shows idle / working / needs-input.
-- [ ] **M3 — Multi-session.** N panes, focus switching, keystroke routing, "this one pinged" highlight.
+- [x] **M3 — Multi-session.** N panes, focus switching, keystroke routing, "this one pinged" highlight.
 - [ ] **M4 — Worktree awareness.** Session knows cwd / branch / dirty state; lazygit popover scoped to the worktree.
 - [ ] **M5 — Lifecycle.** Create / resume / kill sessions in-app; persist session ↔ pane map across restarts.

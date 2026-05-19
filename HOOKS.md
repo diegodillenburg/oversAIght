@@ -8,7 +8,8 @@ When oversaight spawns `claude`, it:
 
 1. Binds a TCP listener on a random free localhost port.
 2. Passes `OVERSAIGHT_PORT=<port>` as an env var to the child.
-3. Listens for hook POSTs at `http://127.0.0.1:$OVERSAIGHT_PORT/event`.
+3. Passes `OVERSAIGHT_SESSION=<our-uuid>` as an env var (used by the hook command to tell oversaight which session pinged — required once you run more than one session).
+4. Listens for hook POSTs at `http://127.0.0.1:$OVERSAIGHT_PORT/event?session=<uuid>`.
 
 ## Add this to `~/.claude/settings.json`
 
@@ -21,7 +22,7 @@ When oversaight spawns `claude`, it:
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- http://127.0.0.1:$OVERSAIGHT_PORT/event; fi"
+            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- \"http://127.0.0.1:$OVERSAIGHT_PORT/event?session=$OVERSAIGHT_SESSION\"; fi"
           }
         ]
       }
@@ -32,7 +33,7 @@ When oversaight spawns `claude`, it:
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- http://127.0.0.1:$OVERSAIGHT_PORT/event; fi"
+            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- \"http://127.0.0.1:$OVERSAIGHT_PORT/event?session=$OVERSAIGHT_SESSION\"; fi"
           }
         ]
       }
@@ -43,7 +44,7 @@ When oversaight spawns `claude`, it:
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- http://127.0.0.1:$OVERSAIGHT_PORT/event; fi"
+            "command": "if [ -n \"$OVERSAIGHT_PORT\" ]; then curl -s -X POST --data-binary @- \"http://127.0.0.1:$OVERSAIGHT_PORT/event?session=$OVERSAIGHT_SESSION\"; fi"
           }
         ]
       }

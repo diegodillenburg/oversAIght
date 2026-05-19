@@ -1,33 +1,33 @@
 //! Sidebar listing the open Claude sessions.
 //!
-//! For M1 we have exactly one session and no focus state — the widget is
-//! intentionally dumb. M3 (multi-session) will turn this into a stateful
-//! list with selection and live status updates per row.
+//! Each row reflects three things at once:
+//!   - the session's status (dot color from Status::dot_color)
+//!   - whether it's the focused session (background highlight)
+//!   - whether it pinged while not focused (yellow star + bold name)
 
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Widget},
+    widgets::{Block, Borders, List, ListItem, Widget},
 };
 
 /// One row in the sidebar. We borrow strings rather than own them — the App
 /// keeps the canonical data, the widget just points at it for one render.
-///
-/// The `'a` lifetime says: "the borrowed `name` lives at least as long as
-/// the SessionRow value." When we put `SessionRow<'a>` into a Sidebar with
-/// its own `'a`, both have to agree, which is what the elided lifetime on
-/// `Sidebar<'a>` is doing.
 pub struct SessionRow<'a> {
     pub name: &'a str,
     pub status: Status,
+    /// `true` for exactly one row at a time — the visible terminal pane's
+    /// session. We highlight its row with a background fill.
+    pub focused: bool,
+    /// `true` if a hook event landed for this session while it wasn't the
+    /// focused one. Cleared the moment the user Tabs to it. The visual is
+    /// a bold name + leading star, so the unfocused session can pull your
+    /// eye to itself without making noise.
+    pub pinged: bool,
 }
 
-/// `#[allow(dead_code)]` on the unused variants: the M2 hook receiver will
-/// flip sessions into Working / NeedsInput. Without the allow, cargo
-/// nags every build. The alternative — gating these behind a feature
-/// flag — is overkill for code that's days away from being live.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub enum Status {
@@ -38,8 +38,6 @@ pub enum Status {
 
 impl Status {
     fn dot_color(self) -> Color {
-        // `self` is taken by value because Status is Copy — no borrow drama,
-        // no allocation, no reason to take a reference.
         match self {
             Status::Idle => Color::DarkGray,
             Status::Working => Color::Cyan,
@@ -54,26 +52,45 @@ pub struct Sidebar<'a> {
 
 impl<'a> Widget for Sidebar<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        // ratatui pattern: build a `Block` for the border/title chrome,
-        // then render a `Paragraph` *with* that block. Paragraph handles
-        // the inner-area math for us — we don't have to call `block.inner()`
-        // ourselves.
         let block = Block::default()
             .title(" Sessions ")
             .borders(Borders::ALL);
 
-        let lines: Vec<Line> = self
+        // Switched from Paragraph to List in M3. The crucial reason:
+        // `ListItem::style` colors the *entire row width* (including
+        // padding past the text), which is what we need for a focused-row
+        // background highlight. A Line's style only colors its spans.
+        let items: Vec<ListItem> = self
             .sessions
             .iter()
             .map(|row| {
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled("●", Style::default().fg(row.status.dot_color())),
                     Span::raw(" "),
-                    Span::raw(row.name),
-                ])
+                ];
+
+                // Pinged-but-not-focused decorations: yellow star + bold
+                // name. We deliberately skip these when focused — once
+                // you're looking at it, the ping marker would just be
+                // visual noise.
+                if row.pinged && !row.focused {
+                    spans.push(Span::styled("★ ", Style::default().fg(Color::Yellow)));
+                }
+                let name_style = if row.pinged && !row.focused {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(row.name, name_style));
+
+                let mut item = ListItem::new(Line::from(spans));
+                if row.focused {
+                    item = item.style(Style::default().bg(Color::DarkGray));
+                }
+                item
             })
             .collect();
 
-        Paragraph::new(lines).block(block).render(area, buf);
+        List::new(items).block(block).render(area, buf);
     }
 }
