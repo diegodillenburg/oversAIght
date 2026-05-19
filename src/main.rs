@@ -264,6 +264,10 @@ struct DevRun {
     /// rendered anywhere.
     #[allow(dead_code)]
     log_path: PathBuf,
+    /// `true` after `kill_dev` so `check_dev_exits` can tell a
+    /// user-triggered SIGTERM apart from a runner that crashed on its
+    /// own. We only toast for the crash path.
+    killed_by_user: bool,
 }
 
 impl DevRun {
@@ -816,6 +820,7 @@ impl App {
             port,
             label: label.clone(),
             log_path,
+            killed_by_user: false,
         });
 
         // Fire-and-forget browser open. If it fails (e.g. headless WSL
@@ -828,8 +833,13 @@ impl App {
     /// SIGTERM the dev process group; do not clear the field. The
     /// next tick's `check_dev_exits` notices the exit and clears.
     fn kill_dev(&mut self, idx: usize) {
-        if let Some(dev) = self.sessions[idx].dev.as_ref() {
+        if let Some(dev) = self.sessions[idx].dev.as_mut() {
             let pgid = dev.pgid();
+            // Mark *before* the kill: `check_dev_exits` reads this
+            // when it sees the child reaped, and we don't want a race
+            // where the process is reaped between SIGTERM and our
+            // setting the flag.
+            dev.killed_by_user = true;
             // Negative pid = process group. `unsafe` because it's an
             // FFI call; semantically safe — kill with our own child's
             // pgid won't reach anyone else's process tree.
@@ -841,14 +851,28 @@ impl App {
 
     /// Each tick: drop any DevRun whose child has exited. Catches both
     /// user-triggered kills (kill_dev → SIGTERM → process exits) and
-    /// crashes (server bailed on its own).
+    /// crashes (server bailed on its own). For the crash path we set
+    /// a toast pointing at the log file so the user can diagnose.
     fn check_dev_exits(&mut self) {
+        // Collect crash messages outside the mutable borrow loop so
+        // we can call `set_toast` (which also mutates `self`) after.
+        let mut crash_msg: Option<String> = None;
         for session in &mut self.sessions {
             if let Some(dev) = session.dev.as_mut() {
                 if matches!(dev.child.try_wait(), Ok(Some(_))) {
+                    if !dev.killed_by_user {
+                        crash_msg = Some(format!(
+                            "{} exited — log: {}",
+                            dev.label,
+                            dev.log_path.display()
+                        ));
+                    }
                     session.dev = None;
                 }
             }
+        }
+        if let Some(msg) = crash_msg {
+            self.set_toast(msg);
         }
     }
 
