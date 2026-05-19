@@ -1,0 +1,33 @@
+[package]
+name = "oversaight"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Error type that lets `?` work uniformly across different error sources.
+# `anyhow::Result<T>` is the application-code equivalent of "I don't care
+# which error variant — just propagate it." For library code you'd reach
+# for `thiserror` instead to keep typed errors.
+anyhow = "1"
+
+# Terminal I/O backend: raw mode, alt screen, input events. ratatui uses
+# this under the hood; we also call into it directly for setup/teardown.
+crossterm = "0.28"
+
+# Spawns child processes attached to a real pseudo-terminal pair (openpty).
+# From the WezTerm project. The async-friendly alternative is `pty-process`,
+# but `portable-pty` has better cross-platform coverage (incl. WSL).
+portable-pty = "0.8"
+
+# Immediate-mode TUI framework. Successor to `tui-rs`. We draw a frame on
+# every event loop tick by calling `terminal.draw(|frame| { ... })`.
+ratatui = "0.29"
+
+# Bridges a `vt100::Parser` screen into a ratatui widget. Without this we'd
+# have to write our own terminal emulator renderer — see crate README for
+# the exact ratatui/vt100 version pairing it expects.
+tui-term = "0.2"
+
+# ANSI/VT100 parser. Feed it bytes from the PTY; ask it for the current
+# screen state. Stateful — owns the cursor, scrollback, attributes, etc.
+vt100 = "0.15"
