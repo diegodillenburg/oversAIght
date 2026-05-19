@@ -22,3 +22,11 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [x] **M4 — Auto-focus on idle.** When the user has been idle >300ms, focus jumps to the next session that needs attention. FIFO queue across multiple pings so no session is starved; never auto-jumps away from a session the user is already viewing.
 - [x] **M5 — Worktree awareness.** Session knows cwd / branch / dirty state; lazygit popover (F3) scoped to the focused session's cwd.
 - [x] **M6 — Lifecycle.** Create (F4) / kill (F2, with confirm) / resume sessions in-app; persist cwds + last focus + claude session ids across restarts at `~/.cache/oversaight/state.json`.
+- [ ] **M7 — Polish.** Backlog of small UX & safety fixes:
+  - **F4 path prompt.** Replace the "spawn at focused cwd" shortcut with a modal input pre-filled with that cwd. User can edit; `Tab` autocompletes against the filesystem (longest-common-prefix + list on ambiguity); `Enter` spawns; `Esc` cancels.
+  - **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
+  - **Mid-turn cyan.** Hook `PreToolUse`/`PostToolUse` so the yellow NeedsInput dot doesn't persist through the rest of the turn after permission approval.
+  - **Dead-resume detection.** Shortly after spawn, check whether `claude --resume <id>` exited immediately (stale id); on failure, retry as a fresh spawn.
+  - **Debounced focus persistence.** Save `last_focused` on change (debounced ~1s), not only on `cleanup()`, so SIGKILL still preserves where you were.
+  - **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).
+  - **Multi-session exit confirm.** Optionally prompt on `Ctrl-Q` if any session is mid-Working — easy to fat-finger right now and lose context.
