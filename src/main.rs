@@ -470,6 +470,13 @@ struct App {
     /// keystrokes are routed to the prompt; maybe_auto_focus is
     /// suppressed; the status row renders the prompt instead.
     prompt: Option<PromptState>,
+
+    // -- M9 transient feedback --
+    /// Short-lived status-bar toast for actions that would otherwise
+    /// silently no-op (no dev runner, can't kill last session, etc.).
+    /// Expires ~3s after creation. pending_kill outranks it; modal
+    /// prompts also override.
+    toast: Option<(Instant, String)>,
 }
 
 impl App {
@@ -544,7 +551,15 @@ impl App {
             hook_port,
             pending_kill: None,
             prompt: None,
+            toast: None,
         })
+    }
+
+    /// Set a transient status-bar message. Expires on its own ~3s
+    /// later (see the top of `run`). Use for "would have silently
+    /// no-op'd" feedback — not the place for long-form errors.
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((Instant::now(), msg.into()));
     }
 
     fn run(&mut self) -> Result<()> {
@@ -554,6 +569,12 @@ impl App {
             if let Some(when) = self.pending_kill {
                 if when.elapsed() > Duration::from_secs(3) {
                     self.pending_kill = None;
+                }
+            }
+            // Expire stale toasts on the same 3s budget.
+            if let Some((when, _)) = &self.toast {
+                if when.elapsed() > Duration::from_secs(3) {
+                    self.toast = None;
                 }
             }
             self.drain_events();
@@ -756,11 +777,11 @@ impl App {
     fn spawn_dev_for(&mut self, idx: usize) -> Result<()> {
         let cwd = self.sessions[idx].effective_cwd();
         let Some((argv, label)) = detect_runner(&cwd) else {
-            // No runner detected — silent no-op for now. Future polish
-            // could flash a "no dev runner found" banner.
+            self.set_toast("no dev runner: need bin/dev or package.json#scripts.dev");
             return Ok(());
         };
         let Some(port) = self.find_free_port() else {
+            self.set_toast("no free port in 3000-3999");
             return Ok(());
         };
 
@@ -793,13 +814,14 @@ impl App {
         self.sessions[idx].dev = Some(DevRun {
             child,
             port,
-            label,
+            label: label.clone(),
             log_path,
         });
 
         // Fire-and-forget browser open. If it fails (e.g. headless WSL
         // without wslu), the user can still hit the URL manually.
         open_url(&format!("http://localhost:{}", port));
+        self.set_toast(format!("dev: {} on :{}", label, port));
         Ok(())
     }
 
@@ -1102,6 +1124,7 @@ impl App {
     /// shifted indices.
     fn kill_focused_session(&mut self) -> Result<()> {
         if self.sessions.len() <= 1 {
+            self.set_toast("can't kill the only session — Ctrl-Q to quit");
             return Ok(());
         }
         let removed = self.focused;
@@ -1345,9 +1368,16 @@ impl App {
         // Kill-confirm banner. Owned String here; we hand a borrowed
         // &str to the widget via `as_deref()` after the closure
         // captures it.
-        let banner: Option<String> = self
-            .pending_kill
-            .map(|_| format!(" kill {}? F6 to confirm  (any other key cancels) ", focused.name));
+        // Banner priority: active kill-confirm > transient toast.
+        // Both render in the same yellow-on-black slot in StatusBar.
+        let banner: Option<String> = if self.pending_kill.is_some() {
+            Some(format!(
+                " kill {}? F6 to confirm  (any other key cancels) ",
+                focused.name
+            ))
+        } else {
+            self.toast.as_ref().map(|(_, msg)| format!(" {} ", msg))
+        };
         // M7 prompt state — when Some, we render a centered modal over
         // the rest of the UI. Snapshot here so the draw closure doesn't
         // need to re-borrow self while it already borrows terminal mutably.
