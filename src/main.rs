@@ -134,6 +134,14 @@ impl Session {
         cmd.cwd(&cwd);
         cmd.env("OVERSAIGHT_PORT", hook_port.to_string());
         cmd.env("OVERSAIGHT_SESSION", &uuid);
+        // We inherit the parent env (portable-pty default), which means
+        // when oversaight is launched from inside a tmux pane the child
+        // also sees TMUX/TMUX_PANE set. Claude Code reads those and
+        // prints a focus-events warning meant for *actual* tmux panes —
+        // but we're a PTY, not tmux. Strip them so Claude doesn't get
+        // confused.
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
         // Resume by Claude session id if we have one. If the id is
         // stale (e.g., transcript was deleted), claude prints an error
         // and exits — the user can F2 to kill the dead session.
@@ -225,6 +233,10 @@ impl LazygitPane {
 
         let mut cmd = CommandBuilder::new("lazygit");
         cmd.cwd(cwd);
+        // Same TMUX-strip as Session::spawn — lazygit doesn't care, but
+        // we want consistent child env across all spawns.
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
         let child = pty.slave.spawn_command(cmd)?;
         drop(pty.slave);
 
