@@ -809,6 +809,11 @@ impl App {
         }
         cmd.current_dir(&cwd);
         cmd.env("PORT", port.to_string());
+        // Useful for apps with multiple ports in Procfile.dev (Sidekiq
+        // dashboards, log agents, etc.) — define them as
+        // `BASE_PORT + ${PORT_OFFSET:-0}` and parallel runs no longer
+        // collide. PORT itself is also `3000 + offset`.
+        cmd.env("PORT_OFFSET", port.saturating_sub(3000).to_string());
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(log_file);
         cmd.stderr(log_file_err);
