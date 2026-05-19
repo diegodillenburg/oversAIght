@@ -32,6 +32,10 @@ pub struct PersistedSession {
     /// still parse — silent forward compat.
     #[serde(default)]
     pub claude_session_id: Option<String>,
+    /// User-given session name (via F2 rename). `None` means "derive
+    /// from cwd basename on load" — the original behavior.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Path to the state file. Returns None only if neither XDG_CACHE_HOME

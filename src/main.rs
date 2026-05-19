@@ -17,9 +17,10 @@
 //   Ctrl-Q          exit
 //   Tab             cycle focus forward
 //   Alt+Left        cycle focus backward
-//   F2              kill focused session (press twice within 3s to confirm)
+//   F2              rename focused session (modal prompt)
 //   F3              open lazygit scoped to the focused session's cwd
 //   F4              open a path prompt to spawn a new session
+//   F5              kill focused session (press twice within 3s to confirm)
 //
 // Path-prompt keys (while prompt is open):
 //   Esc             cancel
@@ -69,7 +70,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Style},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
     Terminal,
 };
 use tui_term::widget::PseudoTerminal;
@@ -288,13 +289,35 @@ fn name_from_cwd(cwd: &Path) -> String {
 // PromptState (M7)
 // ============================================================
 
-/// State for the F4 path prompt. While `App.prompt` is `Some`, every
-/// key event is intercepted by `handle_prompt_key`; the status row is
-/// repurposed as an editable input line; the hardware cursor is shown
-/// at `cursor`. Esc cancels, Enter confirms (validate + spawn).
+/// What this prompt is for. The buffer/cursor/error machinery is the
+/// same in every case; only the *title*, *Tab behavior*, and *Enter
+/// behavior* differ. Adding a new prompt (e.g. "switch cwd of focused
+/// session") is two match arms + a confirm branch.
+#[derive(Clone, Copy)]
+enum PromptKind {
+    /// F4: validate buffer as a directory path and spawn a new session.
+    /// Tab autocompletes against the filesystem.
+    NewSession,
+    /// F2: trim buffer and rename the focused session. Tab is a no-op.
+    RenameSession,
+}
+
+impl PromptKind {
+    fn title(self) -> &'static str {
+        match self {
+            PromptKind::NewSession => " Spawn new session ",
+            PromptKind::RenameSession => " Rename session ",
+        }
+    }
+}
+
+/// State for an open modal prompt. While `App.prompt` is `Some`, every
+/// key event is intercepted by `handle_prompt_key`; the prompt renders
+/// as a centered floating modal; the hardware cursor is positioned at
+/// `cursor`. Esc cancels, Enter confirms.
 struct PromptState {
-    /// The path being edited. Owned so we can mutate freely; rendered
-    /// into the status row each frame.
+    kind: PromptKind,
+    /// The text being edited. Owned so we can mutate freely.
     buffer: String,
     /// Byte offset of the cursor into `buffer`. We keep it on char
     /// boundaries — `prev_char_boundary` / `next_char_boundary` help
@@ -357,12 +380,13 @@ struct App {
 }
 
 impl App {
-    /// `cwds` and `resume_ids` are parallel slices; resume_ids[i]
-    /// is the claude session id to --resume for cwds[i], or None for
-    /// a fresh spawn.
+    /// `cwds`, `resume_ids`, and `names` are parallel slices. `names[i]`
+    /// is a user-given name from state.json; `None` means "derive from
+    /// cwd basename" (the default).
     fn new(
         cwds: Vec<PathBuf>,
         resume_ids: Vec<Option<String>>,
+        names: Vec<Option<String>>,
         last_focused: usize,
     ) -> Result<Self> {
         if cwds.is_empty() {
@@ -372,6 +396,11 @@ impl App {
         // gets out of sync somehow, pad with None rather than panic.
         let resume_ids = if resume_ids.len() == cwds.len() {
             resume_ids
+        } else {
+            cwds.iter().map(|_| None).collect()
+        };
+        let names = if names.len() == cwds.len() {
+            names
         } else {
             cwds.iter().map(|_| None).collect()
         };
@@ -389,8 +418,10 @@ impl App {
         let hook_port = hook_server::spawn(event_tx)?;
 
         let mut sessions = Vec::with_capacity(cwds.len());
-        for (cwd, resume_id) in cwds.into_iter().zip(resume_ids.into_iter()) {
-            let name = name_from_cwd(&cwd);
+        for ((cwd, resume_id), name_opt) in
+            cwds.into_iter().zip(resume_ids).zip(names)
+        {
+            let name = name_opt.unwrap_or_else(|| name_from_cwd(&cwd));
             let uuid = next_session_id();
             sessions.push(Session::spawn(
                 name,
@@ -482,7 +513,11 @@ impl App {
                             continue;
                         }
                         if is_new_session_key(&key) {
-                            self.enter_prompt();
+                            self.enter_new_session_prompt();
+                            continue;
+                        }
+                        if is_rename_key(&key) {
+                            self.enter_rename_prompt();
                             continue;
                         }
                         if is_kill_key(&key) {
@@ -611,7 +646,7 @@ impl App {
     /// Open the F4 path prompt. Pre-fills with the focused session's
     /// cwd (canonical path string), cursor at the end so the user can
     /// either immediately Enter to spawn there, edit, or autocomplete.
-    fn enter_prompt(&mut self) {
+    fn enter_new_session_prompt(&mut self) {
         let cwd = self.sessions[self.focused].cwd.display().to_string();
         // Ensure trailing slash so Tab autocompletes inside the dir
         // immediately, not against sibling names.
@@ -622,34 +657,61 @@ impl App {
         };
         let cursor = buffer.len();
         self.prompt = Some(PromptState {
+            kind: PromptKind::NewSession,
             buffer,
             cursor,
             error: None,
         });
     }
 
-    /// Validate the prompt's buffer and spawn. On failure: keep the
-    /// prompt open and stash an error message; on success: drop the
-    /// prompt and spawn.
+    /// Open the F2 rename prompt. Pre-fills with the focused session's
+    /// current name; cursor at the end.
+    fn enter_rename_prompt(&mut self) {
+        let buffer = self.sessions[self.focused].name.clone();
+        let cursor = buffer.len();
+        self.prompt = Some(PromptState {
+            kind: PromptKind::RenameSession,
+            buffer,
+            cursor,
+            error: None,
+        });
+    }
+
+    /// Validate the prompt's buffer and perform the kind-specific
+    /// action. On failure: keep the prompt open and stash an error;
+    /// on success: drop the prompt.
     fn confirm_prompt(&mut self) -> Result<()> {
         // Take the prompt out so we can fully consume the buffer without
         // borrow gymnastics; if validation fails we put it back.
         let Some(mut prompt) = self.prompt.take() else {
             return Ok(());
         };
-        let expanded = expand_tilde(&prompt.buffer);
-        match expanded.canonicalize() {
-            Ok(canonical) if canonical.is_dir() => {
-                self.open_new_session_at(canonical)?;
-                // self.prompt is already None from the take() above.
+        match prompt.kind {
+            PromptKind::NewSession => {
+                let expanded = expand_tilde(&prompt.buffer);
+                match expanded.canonicalize() {
+                    Ok(canonical) if canonical.is_dir() => {
+                        self.open_new_session_at(canonical)?;
+                    }
+                    Ok(_) => {
+                        prompt.error = Some(String::from("not a directory"));
+                        self.prompt = Some(prompt);
+                    }
+                    Err(e) => {
+                        prompt.error = Some(format!("{}", e));
+                        self.prompt = Some(prompt);
+                    }
+                }
             }
-            Ok(_) => {
-                prompt.error = Some(String::from("not a directory"));
-                self.prompt = Some(prompt);
-            }
-            Err(e) => {
-                prompt.error = Some(format!("{}", e));
-                self.prompt = Some(prompt);
+            PromptKind::RenameSession => {
+                let new_name = prompt.buffer.trim().to_string();
+                if new_name.is_empty() {
+                    prompt.error = Some(String::from("name cannot be empty"));
+                    self.prompt = Some(prompt);
+                } else {
+                    self.sessions[self.focused].name = new_name;
+                    self.save_state();
+                }
             }
         }
         Ok(())
@@ -682,9 +744,13 @@ impl App {
             }
             KeyCode::Tab => {
                 if let Some(p) = self.prompt.as_mut() {
-                    if let Some(completed) = autocomplete_path(&p.buffer) {
-                        p.buffer = completed;
-                        p.cursor = p.buffer.len();
+                    // Tab only autocompletes for path-style prompts.
+                    // Rename has no FS to complete against — silent no-op.
+                    if matches!(p.kind, PromptKind::NewSession) {
+                        if let Some(completed) = autocomplete_path(&p.buffer) {
+                            p.buffer = completed;
+                            p.cursor = p.buffer.len();
+                        }
                     }
                 }
             }
@@ -821,6 +887,17 @@ impl App {
                 .map(|s| state::PersistedSession {
                     cwd: s.cwd.clone(),
                     claude_session_id: s.claude_session_id.clone(),
+                    // Persist names only if they diverge from the
+                    // derived-from-cwd default. Keeps state.json clean
+                    // for the common case where nobody renamed.
+                    name: {
+                        let derived = name_from_cwd(&s.cwd);
+                        if s.name == derived {
+                            None
+                        } else {
+                            Some(s.name.clone())
+                        }
+                    },
                 })
                 .collect(),
         };
@@ -985,13 +1062,13 @@ impl App {
         let banner: Option<String> = self
             .pending_kill
             .map(|_| format!(" kill {}? F2 to confirm  (any other key cancels) ", focused.name));
-        // M7 prompt state — when Some, the status row is overridden
-        // with the editable prompt line. We snapshot buffer/cursor/
-        // error here so the draw closure doesn't have to re-borrow self.
-        let prompt_snapshot: Option<(String, usize, Option<String>)> = self
+        // M7 prompt state — when Some, we render a centered modal over
+        // the rest of the UI. Snapshot here so the draw closure doesn't
+        // need to re-borrow self while it already borrows terminal mutably.
+        let prompt_snapshot: Option<(PromptKind, String, usize, Option<String>)> = self
             .prompt
             .as_ref()
-            .map(|p| (p.buffer.clone(), p.cursor, p.error.clone()));
+            .map(|p| (p.kind, p.buffer.clone(), p.cursor, p.error.clone()));
         // When lazygit is up, it owns the terminal pane: render its
         // parser with a " lazygit " title instead of the session's.
         let (title, parser) = if let Some(lg) = &self.lazygit {
@@ -1023,46 +1100,73 @@ impl App {
             );
 
             // --- Status bar ---
-            // --- Status row ---
-            // Prompt takes precedence over the normal status bar; the
-            // banner (kill confirm) takes precedence over the dirty/
-            // branch render but yields to the prompt.
-            if let Some((buffer, cursor, error)) = prompt_snapshot {
-                let text = match &error {
-                    Some(err) => format!(" ▸ {}  ({})", buffer, err),
-                    None => format!(" ▸ {}", buffer),
-                };
-                let style = if error.is_some() {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().fg(Color::Yellow)
+            // --- Status row (always the normal status bar; modal
+            // overlays on top of everything else further down) ---
+            frame.render_widget(
+                status_bar::StatusBar {
+                    cwd: &cwd_str,
+                    branch,
+                    dirty,
+                    banner: banner.as_deref(),
+                },
+                regions.status,
+            );
+
+            // --- Centered modal overlay (M7 v2) ---
+            // Rendered last so it covers the underlying widgets. `Clear`
+            // wipes the cells underneath first so the modal looks solid
+            // rather than ghosting whatever was there before.
+            if let Some((kind, buffer, cursor, error)) = prompt_snapshot {
+                let frame_area = frame.area();
+                let modal = centered_rect(70, frame_area, 5);
+                frame.render_widget(Clear, modal);
+
+                let block = Block::default()
+                    .title(kind.title())
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(Color::Yellow));
+                let inner = block.inner(modal);
+                frame.render_widget(block, modal);
+
+                // Line 1: the editable buffer, prefixed with ▸ .
+                let buffer_line_rect = Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 1,
                 };
                 frame.render_widget(
-                    Paragraph::new(text).style(style),
-                    regions.status,
+                    Paragraph::new(format!(" ▸ {}", buffer)),
+                    buffer_line_rect,
                 );
-                // Position the hardware cursor at the right column.
-                // " ▸ " is 3 cells (leading space + arrow + space).
-                // ratatui auto-shows the cursor for this frame because
-                // we called set_cursor_position; on prompt-less frames
-                // it stays hidden.
+
+                // Line 2 (if there's space and an error): error message.
+                if let (Some(err), true) = (&error, inner.height >= 2) {
+                    let err_rect = Rect {
+                        x: inner.x,
+                        y: inner.y.saturating_add(1),
+                        width: inner.width,
+                        height: 1,
+                    };
+                    frame.render_widget(
+                        Paragraph::new(format!("   {}", err))
+                            .style(Style::default().fg(Color::Red)),
+                        err_rect,
+                    );
+                }
+
+                // Hardware cursor inside the modal. " ▸ " = 3 cells.
                 let chars_before = buffer[..cursor].chars().count();
-                let cursor_x =
-                    regions.status.x.saturating_add(3 + chars_before as u16);
+                let cursor_x = inner.x.saturating_add(3 + chars_before as u16);
                 frame.set_cursor_position(Position {
                     x: cursor_x,
-                    y: regions.status.y,
+                    y: inner.y,
                 });
-            } else {
-                frame.render_widget(
-                    status_bar::StatusBar {
-                        cwd: &cwd_str,
-                        branch,
-                        dirty,
-                        banner: banner.as_deref(),
-                    },
-                    regions.status,
-                );
+
+                // Silence unused-binding warnings if `kind` ends up only
+                // used for the title — `_ = kind;` would also work, but
+                // we DO use it via kind.title() above, so this is fine.
+                let _ = kind;
             }
         })?;
         Ok(())
@@ -1149,12 +1253,16 @@ fn is_lazygit_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(3)
 }
 
-fn is_kill_key(key: &KeyEvent) -> bool {
+fn is_rename_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(2)
 }
 
 fn is_new_session_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(4)
+}
+
+fn is_kill_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(5)
 }
 
 /// Translate a crossterm `KeyEvent` into the byte sequence a terminal
@@ -1227,6 +1335,25 @@ fn compute_regions(area: Rect) -> Regions {
         terminal_outer,
         terminal_inner,
         status,
+    }
+}
+
+/// Return a Rect that's centered inside `parent`, `percent_x` percent
+/// of `parent`'s width and exactly `height_rows` tall (capped at the
+/// parent's height). The classic ratatui centered-popup pattern, but
+/// fixed-height rather than percent-height because our modals know
+/// how many rows they need.
+fn centered_rect(percent_x: u16, parent: Rect, height_rows: u16) -> Rect {
+    let height = height_rows.min(parent.height);
+    let width = (parent.width as u32 * percent_x as u32 / 100) as u16;
+    let width = width.min(parent.width);
+    let x = parent.x + (parent.width.saturating_sub(width)) / 2;
+    let y = parent.y + (parent.height.saturating_sub(height)) / 2;
+    Rect {
+        x,
+        y,
+        width,
+        height,
     }
 }
 
@@ -1411,11 +1538,12 @@ fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     }
 }
 
-/// What we figured out at boot — parallel `cwds`/`resume_ids` plus the
-/// last focused index to restore.
+/// What we figured out at boot — parallel `cwds`/`resume_ids`/`names`
+/// plus the last focused index to restore.
 struct Startup {
     cwds: Vec<PathBuf>,
     resume_ids: Vec<Option<String>>,
+    names: Vec<Option<String>>,
     last_focused: usize,
 }
 
@@ -1434,10 +1562,11 @@ fn parse_startup() -> Result<Startup> {
             }
             cwds.push(p.canonicalize()?);
         }
-        let resume_ids = vec![None; cwds.len()];
+        let n = cwds.len();
         return Ok(Startup {
             cwds,
-            resume_ids,
+            resume_ids: vec![None; n],
+            names: vec![None; n],
             last_focused: 0,
         });
     }
@@ -1452,9 +1581,12 @@ fn parse_startup() -> Result<Startup> {
             let cwds: Vec<PathBuf> = live.iter().map(|s| s.cwd.clone()).collect();
             let resume_ids: Vec<Option<String>> =
                 live.iter().map(|s| s.claude_session_id.clone()).collect();
+            let names: Vec<Option<String>> =
+                live.iter().map(|s| s.name.clone()).collect();
             return Ok(Startup {
                 cwds,
                 resume_ids,
+                names,
                 last_focused: state.last_focused,
             });
         }
@@ -1463,13 +1595,19 @@ fn parse_startup() -> Result<Startup> {
     Ok(Startup {
         cwds: vec![std::env::current_dir()?],
         resume_ids: vec![None],
+        names: vec![None],
         last_focused: 0,
     })
 }
 
 fn main() -> Result<()> {
     let startup = parse_startup()?;
-    let mut app = App::new(startup.cwds, startup.resume_ids, startup.last_focused)?;
+    let mut app = App::new(
+        startup.cwds,
+        startup.resume_ids,
+        startup.names,
+        startup.last_focused,
+    )?;
     let result = app.run();
     app.cleanup()?;
     result
