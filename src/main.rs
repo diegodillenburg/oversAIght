@@ -1061,7 +1061,7 @@ impl App {
         // captures it.
         let banner: Option<String> = self
             .pending_kill
-            .map(|_| format!(" kill {}? F2 to confirm  (any other key cancels) ", focused.name));
+            .map(|_| format!(" kill {}? F5 to confirm  (any other key cancels) ", focused.name));
         // M7 prompt state — when Some, we render a centered modal over
         // the rest of the UI. Snapshot here so the draw closure doesn't
         // need to re-borrow self while it already borrows terminal mutably.
@@ -1112,13 +1112,29 @@ impl App {
                 regions.status,
             );
 
+            // --- F-keys cheatsheet (one row below the status row) ---
+            frame.render_widget(
+                Paragraph::new(key_hints_line())
+                    .style(Style::default().fg(Color::DarkGray)),
+                regions.keys,
+            );
+
             // --- Centered modal overlay (M7 v2) ---
             // Rendered last so it covers the underlying widgets. `Clear`
             // wipes the cells underneath first so the modal looks solid
             // rather than ghosting whatever was there before.
+            //
+            // Sizing: 50% of frame width capped at 80 cols (anything
+            // wider feels bloated). Height is 3 rows in the common case
+            // (top border + buffer + bottom border) and 4 when there's
+            // an error row to show. Compact like a vim cmdline rather
+            // than a Telescope picker.
             if let Some((kind, buffer, cursor, error)) = prompt_snapshot {
                 let frame_area = frame.area();
-                let modal = centered_rect(70, frame_area, 5);
+                let modal_w =
+                    (((frame_area.width as u32) * 50 / 100) as u16).min(80);
+                let modal_h = if error.is_some() { 4 } else { 3 };
+                let modal = centered_rect(frame_area, modal_w, modal_h);
                 frame.render_widget(Clear, modal);
 
                 let block = Block::default()
@@ -1307,15 +1323,25 @@ struct Regions {
     terminal_outer: Rect,
     terminal_inner: Rect,
     status: Rect,
+    /// One-row F-key cheatsheet across the bottom, below the status row.
+    keys: Rect,
 }
 
 fn compute_regions(area: Rect) -> Regions {
+    // Three vertical rows now: body (top, takes the slack), status (1),
+    // keys (1). Adding the keys row shrinks the body's height by 1,
+    // which the terminal_inner inherits automatically.
     let vert = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
         .split(area);
     let body = vert[0];
     let status = vert[1];
+    let keys = vert[2];
 
     let horiz = Layout::default()
         .direction(Direction::Horizontal)
@@ -1335,18 +1361,46 @@ fn compute_regions(area: Rect) -> Regions {
         terminal_outer,
         terminal_inner,
         status,
+        keys,
     }
 }
 
-/// Return a Rect that's centered inside `parent`, `percent_x` percent
-/// of `parent`'s width and exactly `height_rows` tall (capped at the
-/// parent's height). The classic ratatui centered-popup pattern, but
-/// fixed-height rather than percent-height because our modals know
-/// how many rows they need.
-fn centered_rect(percent_x: u16, parent: Rect, height_rows: u16) -> Rect {
-    let height = height_rows.min(parent.height);
-    let width = (parent.width as u32 * percent_x as u32 / 100) as u16;
+/// Build the bottom-row keybind cheatsheet. Each key is cyan, the
+/// label is default fg. Static contents — no allocations per frame.
+fn key_hints_line() -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+    let key = Style::default().fg(Color::Cyan);
+    let sep = " · ";
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled("F2", key),
+        Span::raw(" rename"),
+        Span::raw(sep),
+        Span::styled("F3", key),
+        Span::raw(" lazygit"),
+        Span::raw(sep),
+        Span::styled("F4", key),
+        Span::raw(" new"),
+        Span::raw(sep),
+        Span::styled("F5", key),
+        Span::raw(" kill"),
+        Span::raw(sep),
+        Span::styled("Tab", key),
+        Span::raw(" next"),
+        Span::raw(sep),
+        Span::styled("Alt+←", key),
+        Span::raw(" prev"),
+        Span::raw(sep),
+        Span::styled("Ctrl+Q", key),
+        Span::raw(" quit "),
+    ])
+}
+
+/// Return a Rect of explicit `width` × `height`, centered inside `parent`.
+/// Caps each dimension at the parent's size (handles tiny terminals).
+fn centered_rect(parent: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(parent.width);
+    let height = height.min(parent.height);
     let x = parent.x + (parent.width.saturating_sub(width)) / 2;
     let y = parent.y + (parent.height.saturating_sub(height)) / 2;
     Rect {
