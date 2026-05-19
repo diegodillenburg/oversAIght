@@ -105,6 +105,24 @@ struct Session {
     /// for this session. Persisted to state.json so a future oversaight
     /// run can `claude --resume <id>` to pick up where we left off.
     claude_session_id: Option<String>,
+    /// When `Some`, this session was spawned with `claude --worktree <name>`.
+    /// Claude created (or reused) `.claude/worktrees/<name>/` at the
+    /// repo root and is operating there. The display path / git queries
+    /// use `effective_cwd()` which folds this in.
+    worktree_name: Option<String>,
+}
+
+impl Session {
+    /// Where Claude is actually running. For bare sessions = cwd; for
+    /// worktree sessions = `cwd/.claude/worktrees/<name>`. Git queries
+    /// and the status bar both want this, not the literal `cwd` we
+    /// handed to CommandBuilder.
+    fn effective_cwd(&self) -> PathBuf {
+        match &self.worktree_name {
+            Some(name) => self.cwd.join(".claude/worktrees").join(name),
+            None => self.cwd.clone(),
+        }
+    }
 }
 
 impl Session {
@@ -118,9 +136,19 @@ impl Session {
         hook_port: u16,
         inner: Rect,
         resume_id: Option<&str>,
+        worktree_name: Option<String>,
     ) -> Result<Self> {
-        let branch = current_branch(&cwd);
-        let dirty = is_dirty(&cwd);
+        // Branch and dirty are queried from the *effective* cwd —
+        // i.e., the worktree dir for worktree sessions. At spawn time
+        // the worktree dir may not exist yet (Claude creates it after
+        // the child starts), so these initial values can be wrong;
+        // the focus-change refresh corrects them.
+        let effective = match &worktree_name {
+            Some(n) => cwd.join(".claude/worktrees").join(n),
+            None => cwd.clone(),
+        };
+        let branch = current_branch(&effective);
+        let dirty = is_dirty(&effective);
 
         let pty_size = PtySize {
             rows: inner.height,
@@ -148,6 +176,13 @@ impl Session {
         if let Some(id) = resume_id {
             cmd.arg("--resume");
             cmd.arg(id);
+        }
+        // Worktree mode: Claude handles creation, branch (`worktree-<name>`),
+        // and auto-cleanup-on-clean. Dirty worktrees persist across runs
+        // and reusing the same name re-enters them.
+        if let Some(wt) = &worktree_name {
+            cmd.arg("--worktree");
+            cmd.arg(wt);
         }
         let child = pty.slave.spawn_command(cmd)?;
         drop(pty.slave);
@@ -192,6 +227,7 @@ impl Session {
             // If it was None at spawn time, drain_events will fill it in
             // when the first hook event arrives.
             claude_session_id: resume_id.map(|s| s.to_string()),
+            worktree_name,
         })
     }
 }
@@ -447,6 +483,9 @@ impl App {
                 hook_port,
                 regions.terminal_inner,
                 resume_id.as_deref(),
+                // Startup sessions are always bare — they're the first
+                // session per cwd by definition.
+                None,
             )?);
         }
 
@@ -609,16 +648,21 @@ impl App {
         self.attention_queue.retain(|&idx| idx != self.focused);
         // Refresh dirty: the user may have made commits in another
         // terminal since the last time we focused this session.
-        self.refresh_session_dirty(self.focused);
+        self.refresh_session_git(self.focused);
     }
 
-    /// Refresh `dirty` for one session by re-running `git status`.
-    /// Synchronous — fine for low-frequency triggers (focus change,
-    /// lazygit close). Don't put this on the per-tick hot path.
-    fn refresh_session_dirty(&mut self, idx: usize) {
+    /// Refresh `branch` and `dirty` for one session by re-running git
+    /// at the session's *effective* cwd (the worktree dir if this is a
+    /// worktree session, else the plain cwd). Synchronous — fine for
+    /// low-frequency triggers (focus change, lazygit close). Don't put
+    /// this on the per-tick hot path.
+    fn refresh_session_git(&mut self, idx: usize) {
+        let effective = self.sessions[idx].effective_cwd();
         // Compute first (immutable borrow ends with the call return),
         // then store. Sequencing the borrows like this sidesteps E0502.
-        let dirty = is_dirty(&self.sessions[idx].cwd);
+        let branch = current_branch(&effective);
+        let dirty = is_dirty(&effective);
+        self.sessions[idx].branch = branch;
         self.sessions[idx].dirty = dirty;
     }
 
@@ -639,6 +683,11 @@ impl App {
     /// Spawn a new Claude session at the given cwd, using `name_opt`
     /// (trimmed) or the auto-generated uuid as the display name.
     /// Becomes focused immediately and clears any pending kill arm.
+    ///
+    /// Worktree decision: if the cwd is already in use by a live
+    /// session AND the cwd is a git repo, spawn with `--worktree`.
+    /// Otherwise bare. The first session in any given cwd is always
+    /// bare (Claude requires the trust dialog before --worktree works).
     fn open_new_session_at(&mut self, cwd: PathBuf, name_opt: Option<String>) -> Result<()> {
         let size = self.terminal.size()?;
         let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
@@ -648,6 +697,17 @@ impl App {
         // closure form (`unwrap_or_else`) skips the clone when the
         // user actually supplied a name.
         let name = name_opt.unwrap_or_else(|| uuid.clone());
+
+        let cwd_collides = self.sessions.iter().any(|s| s.cwd == cwd);
+        let worktree_name = if cwd_collides && is_git_repo(&cwd) {
+            // Sanitize the display name into a git-branch-safe handle.
+            // Deterministic — same input → same worktree, which is how
+            // re-entering a dirty worktree works across runs.
+            Some(sanitize_worktree_name(&name))
+        } else {
+            None
+        };
+
         let session = Session::spawn(
             name,
             cwd,
@@ -655,6 +715,7 @@ impl App {
             self.hook_port,
             regions.terminal_inner,
             None,
+            worktree_name,
         )?;
         self.sessions.push(session);
         self.focused = self.sessions.len() - 1;
@@ -944,6 +1005,7 @@ impl App {
                             Some(s.name.clone())
                         }
                     },
+                    worktree_name: s.worktree_name.clone(),
                 })
                 .collect(),
         };
@@ -972,7 +1034,7 @@ impl App {
             let _ = lg.child.kill();
             let session_idx = lg.for_session;
             if session_idx < self.sessions.len() {
-                self.refresh_session_dirty(session_idx);
+                self.refresh_session_git(session_idx);
             }
         }
     }
@@ -1076,7 +1138,7 @@ impl App {
             }
             self.focused = idx;
             self.sessions[idx].pinged = false;
-            self.refresh_session_dirty(idx);
+            self.refresh_session_git(idx);
             return;
         }
     }
@@ -1099,7 +1161,10 @@ impl App {
             .collect();
 
         let focused = &self.sessions[self.focused];
-        let cwd_str = focused.cwd.display().to_string();
+        // Status bar displays the effective cwd — worktree dir for
+        // worktree sessions, plain cwd otherwise. Home-shortened for
+        // readability.
+        let cwd_str = shorten_home(&focused.effective_cwd());
         let branch = focused.branch.as_deref();
         let dirty = focused.dirty;
         // Kill-confirm banner. Owned String here; we hand a borrowed
@@ -1460,6 +1525,42 @@ fn centered_rect(parent: Rect, width: u16, height: u16) -> Rect {
 // ============================================================
 // Helpers: git, args, main
 // ============================================================
+
+/// Is `path` inside a git working tree? Used to gate `--worktree` —
+/// no point trying to spawn a worktree session on a non-git directory.
+fn is_git_repo(path: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(path)
+        .output()
+        .map(|o| o.status.success() && o.stdout.starts_with(b"true"))
+        .unwrap_or(false)
+}
+
+/// Sanitize a display name into a git-branch-safe worktree handle.
+/// Letters/digits/`_`/`.` survive; anything else collapses into a
+/// single `-`; leading/trailing dashes are stripped; pure-empty input
+/// falls back to "session". Deterministic — same input → same output,
+/// which lets users re-enter a dirty worktree by reusing the name.
+fn sanitize_worktree_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_dash = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() || c == '_' || c == '.' {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed
+    }
+}
 
 /// Quick dirty check: `git status --porcelain` prints one line per
 /// changed file. Empty stdout ⇒ clean. We don't distinguish staged vs.

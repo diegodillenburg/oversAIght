@@ -36,6 +36,11 @@ pub struct PersistedSession {
     /// from cwd basename on load" — the original behavior.
     #[serde(default)]
     pub name: Option<String>,
+    /// If this session was spawned with `--worktree <name>`, the
+    /// (sanitized) handle. Persisted so a future "restore layout"
+    /// flow can re-enter the same worktree by re-passing it.
+    #[serde(default)]
+    pub worktree_name: Option<String>,
 }
 
 /// Path to the state file. Returns None only if neither XDG_CACHE_HOME
