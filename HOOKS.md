@@ -79,3 +79,25 @@ curl -s -v -X POST --data-binary '{"session_id":"x","hook_event_name":"Notificat
 - The hook command runs under `sh -c`, so `$OVERSAIGHT_PORT` expands at exec time.
 - Sessions started *outside* oversaight have no `OVERSAIGHT_PORT` set, so the hook becomes a no-op.
 - No auth — the server only binds to `127.0.0.1`, so only processes on the same machine can hit it.
+
+## Known limitations of the current state machine
+
+These are intentional rough edges for the M2 minimum. Each has a clear polish path; none of them block daily use.
+
+### Yellow dot persists after permission approval
+
+When Claude pauses for a permission prompt, `Notification` fires and the dot goes yellow. When you approve, Claude resumes work — but no hook fires for "permission granted," so the dot stays yellow until the final `Stop` arrives at end-of-turn.
+
+*Polish path:* hook `PreToolUse` (flip back to Working before each tool call) and/or `PostToolUse` (back to Working between tool calls). This gives a proper mid-turn cyan/yellow/cyan rhythm.
+
+### ~50–300ms perceived lag on state changes
+
+The main loop's input poll has a 50ms timeout, so the worst-case dot-update delay from event-arrival is 50ms. On top of that, the upstream chain — Claude deciding it needs permission, the hook command spawning, curl connecting — adds 100–250ms that's not ours to optimize.
+
+*Polish path:* replace the timer-driven redraw with an mpsc "redraw needed" signal driven by the PTY reader thread and the hook server, so the loop only wakes when there's actually something to do. Snappier *and* lower idle CPU.
+
+### No `Drop` on App; panics leave the host terminal in raw mode
+
+If something panics before `cleanup()` runs, the host terminal stays in raw mode + alt screen. `reset` from another shell fixes it.
+
+*Polish path:* implement `Drop for App` that calls the cleanup steps, so they run on both normal exit and unwind.
