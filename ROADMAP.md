@@ -19,6 +19,6 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [x] **M1 — Layout chrome.** Sidebar + status bar around the terminal pane. Still single-session.
 - [x] **M2 — Hook receiver.** Local server consumes Claude hook payloads; session shows idle / working / needs-input.
 - [x] **M3 — Multi-session.** N panes, focus switching, keystroke routing, "this one pinged" highlight.
-- [ ] **M4 — Auto-focus on idle.** When the user has been idle >300ms, focus jumps to the next session that needs attention. FIFO queue across multiple pings so no session is starved; never auto-jumps away from a session the user is already viewing.
+- [x] **M4 — Auto-focus on idle.** When the user has been idle >300ms, focus jumps to the next session that needs attention. FIFO queue across multiple pings so no session is starved; never auto-jumps away from a session the user is already viewing.
 - [ ] **M5 — Worktree awareness.** Session knows cwd / branch / dirty state; lazygit popover (F3) scoped to the focused session's cwd.
 - [ ] **M6 — Lifecycle.** Create (F4) / kill (F2, with confirm) / resume sessions in-app; persist cwds + last focus + claude session ids across restarts at `~/.cache/oversaight/state.json`.

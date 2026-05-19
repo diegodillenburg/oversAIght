@@ -24,13 +24,14 @@ mod hook_server;
 mod sidebar;
 mod status_bar;
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use crossterm::{
@@ -171,6 +172,21 @@ struct App {
     /// session. Invariant: `focused < sessions.len()`.
     focused: usize,
     event_rx: mpsc::Receiver<hook_server::InboundEvent>,
+
+    // -- M4 auto-focus state --
+    /// Monotonic timestamp of the last key event we processed. We compare
+    /// `Instant::now() - last_input_at` against the idle threshold to
+    /// decide whether to surface a pending session. `Instant` (as opposed
+    /// to `SystemTime`) is guaranteed monotonic and immune to wall-clock
+    /// jumps — the right primitive for "how long since X".
+    last_input_at: Instant,
+
+    /// FIFO of session indices that are awaiting attention. Pushed when a
+    /// session transitions INTO `NeedsInput` while not focused; popped
+    /// (or GC'd) when the session leaves `NeedsInput` or becomes focused.
+    /// `VecDeque` gives O(1) push_back / pop_front; over the small N of
+    /// sessions we run, the `contains()` dedupe check is also trivial.
+    attention_queue: VecDeque<usize>,
 }
 
 impl App {
@@ -209,18 +225,28 @@ impl App {
             sessions,
             focused: 0,
             event_rx,
+            last_input_at: Instant::now(),
+            attention_queue: VecDeque::new(),
         })
     }
 
     fn run(&mut self) -> Result<()> {
         loop {
             self.drain_events();
+            self.maybe_auto_focus();
             self.draw()?;
             self.sync_size()?;
 
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
                     Event::Key(key) => {
+                        // Any key event counts as "user is actively here"
+                        // — even modifier-only presses or focus shortcuts.
+                        // We bump this before the quit check so that the
+                        // last-input bookkeeping is consistent even on
+                        // the exit path.
+                        self.last_input_at = Instant::now();
+
                         if is_quit(&key) {
                             return Ok(());
                         }
@@ -269,6 +295,10 @@ impl App {
         // Clear the ping marker on the now-focused session — the user
         // has acknowledged it by looking at it.
         self.sessions[self.focused].pinged = false;
+        // Also drop it from the attention queue: a manual focus is the
+        // user telling us "yes, I see this one; don't auto-yank me here
+        // again next idle cycle."
+        self.attention_queue.retain(|&idx| idx != self.focused);
     }
 
     /// Drain all pending hook events and fold them into per-session state.
@@ -290,19 +320,71 @@ impl App {
                 continue;
             };
 
-            let cur = self.sessions[idx].status;
+            let prev = self.sessions[idx].status;
             let new_status = match inbound.event.hook_event_name.as_str() {
                 "Notification" => sidebar::Status::NeedsInput,
                 "Stop" => sidebar::Status::Idle,
                 "UserPromptSubmit" => sidebar::Status::Working,
-                _ => cur,
+                _ => prev,
             };
             self.sessions[idx].status = new_status;
             // Only flag a ping if the user *isn't* already looking at
             // this session — otherwise the marker would be visual noise.
             if idx != self.focused {
                 self.sessions[idx].pinged = true;
+
+                // Auto-focus queue: only push on a *transition into*
+                // NeedsInput, not every Notification arriving while
+                // already in NeedsInput (would duplicate the queue
+                // entry on repeated permission prompts). `matches!` is
+                // the idiomatic enum-equality without deriving PartialEq.
+                let entering_needs_input =
+                    matches!(new_status, sidebar::Status::NeedsInput)
+                        && !matches!(prev, sidebar::Status::NeedsInput);
+                if entering_needs_input && !self.attention_queue.contains(&idx) {
+                    self.attention_queue.push_back(idx);
+                }
             }
+        }
+    }
+
+    /// M4 core: if the user has been idle for >300ms and there's a
+    /// session waiting for attention, shift focus to it. Crucial
+    /// constraint — never auto-jump *away* from a session that already
+    /// needs the user's input. That would yank them off something they
+    /// were about to respond to.
+    fn maybe_auto_focus(&mut self) {
+        // Threshold gate.
+        if self.last_input_at.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        // If the focused session already needs the user, leave it be —
+        // they're about to act on it.
+        if matches!(
+            self.sessions[self.focused].status,
+            sidebar::Status::NeedsInput
+        ) {
+            return;
+        }
+        // GC stale entries: sessions that no longer need attention (Claude
+        // moved on to Working, or finished with Stop). Keeps the queue
+        // honest without us having to remove on every status transition.
+        self.attention_queue.retain(|&idx| {
+            idx < self.sessions.len()
+                && matches!(
+                    self.sessions[idx].status,
+                    sidebar::Status::NeedsInput
+                )
+        });
+        // Pop the front; if it's somehow the focused session, skip and
+        // keep popping until we find a different one or exhaust the queue.
+        while let Some(idx) = self.attention_queue.pop_front() {
+            if idx == self.focused {
+                continue;
+            }
+            self.focused = idx;
+            self.sessions[idx].pinged = false;
+            return;
         }
     }
 
