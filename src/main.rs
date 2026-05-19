@@ -17,8 +17,13 @@
 //   Ctrl-Q          exit
 //   Tab             cycle focus forward
 //   Alt+Left        cycle focus backward
+//   F3              open lazygit scoped to the focused session's cwd
 // Shift+Tab is deliberately NOT intercepted — Claude uses it to cycle
 // modes, so it passes through to the focused session as BackTab.
+//
+// While lazygit is up: every key (except Ctrl-Q) goes to lazygit;
+// focus cycling and auto-focus are suppressed. Close lazygit with its
+// own `q` to return to the normal pane.
 
 mod hook_server;
 mod sidebar;
@@ -27,7 +32,7 @@ mod status_bar;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -71,6 +76,9 @@ struct Session {
     /// `true` if an event landed for this session while it wasn't focused.
     /// Cleared the moment the user focuses it — see `App::cycle_focus`.
     pinged: bool,
+    /// Working tree has uncommitted changes (per `git status --porcelain`).
+    /// Refreshed on focus change and after lazygit exits.
+    dirty: bool,
 }
 
 impl Session {
@@ -85,6 +93,7 @@ impl Session {
         inner: Rect,
     ) -> Result<Self> {
         let branch = current_branch(&cwd);
+        let dirty = is_dirty(&cwd);
 
         let pty_size = PtySize {
             rows: inner.height,
@@ -136,6 +145,83 @@ impl Session {
             child,
             status: sidebar::Status::Idle,
             pinged: false,
+            dirty,
+        })
+    }
+}
+
+// ============================================================
+// LazygitPane
+// ============================================================
+
+/// A transient PTY pane that takes over the terminal area while open.
+/// On EOF (the lazygit process exits), the reader thread sets `exited`
+/// to true; the main loop notices and drops the pane on the next tick.
+struct LazygitPane {
+    parser: Arc<Mutex<vt100::Parser>>,
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    /// `Arc<AtomicBool>` is the canonical cross-thread "did this happen?"
+    /// signaler in std-only Rust. The reader thread flips it with
+    /// `Release` ordering on EOF; the main loop reads with `Acquire`.
+    /// That pair guarantees any writes that *preceded* the store are
+    /// visible after the load — overkill for a bool, but the right
+    /// habit for memory-ordering with shared state.
+    exited: Arc<AtomicBool>,
+    /// Index of the session whose cwd this lazygit was opened for.
+    /// Used to refresh that session's `dirty` flag on close — commits
+    /// made inside lazygit would otherwise leave the marker stale.
+    for_session: usize,
+}
+
+impl LazygitPane {
+    fn spawn(cwd: &Path, inner: Rect, for_session: usize) -> Result<Self> {
+        let pty_size = PtySize {
+            rows: inner.height,
+            cols: inner.width,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pty = native_pty_system().openpty(pty_size)?;
+
+        let mut cmd = CommandBuilder::new("lazygit");
+        cmd.cwd(cwd);
+        let child = pty.slave.spawn_command(cmd)?;
+        drop(pty.slave);
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            inner.height,
+            inner.width,
+            0,
+        )));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let mut reader = pty.master.try_clone_reader()?;
+        let parser_for_reader = Arc::clone(&parser);
+        let exited_for_reader = Arc::clone(&exited);
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => parser_for_reader.lock().unwrap().process(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            // EOF on master = child process closed. Signal main loop.
+            exited_for_reader.store(true, Ordering::Release);
+        });
+
+        let writer = pty.master.take_writer()?;
+
+        Ok(Self {
+            parser,
+            master: pty.master,
+            writer,
+            child,
+            exited,
+            for_session,
         })
     }
 }
@@ -187,6 +273,13 @@ struct App {
     /// `VecDeque` gives O(1) push_back / pop_front; over the small N of
     /// sessions we run, the `contains()` dedupe check is also trivial.
     attention_queue: VecDeque<usize>,
+
+    // -- M5 lazygit pane --
+    /// When `Some`, a lazygit child process owns the terminal pane.
+    /// Keystrokes (other than Ctrl-Q) go to it; sessions keep running
+    /// in the background. Replaces normal session rendering until
+    /// the user closes lazygit via its own `q`.
+    lazygit: Option<LazygitPane>,
 }
 
 impl App {
@@ -227,12 +320,14 @@ impl App {
             event_rx,
             last_input_at: Instant::now(),
             attention_queue: VecDeque::new(),
+            lazygit: None,
         })
     }
 
     fn run(&mut self) -> Result<()> {
         loop {
             self.drain_events();
+            self.check_lazygit_exit();
             self.maybe_auto_focus();
             self.draw()?;
             self.sync_size()?;
@@ -249,6 +344,29 @@ impl App {
 
                         if is_quit(&key) {
                             return Ok(());
+                        }
+
+                        // Lazygit takeover: while a lazygit pane is open,
+                        // every other key flows to it. No focus cycling,
+                        // no F3 (it's already open) — just keystrokes
+                        // routed straight to lazygit's writer. The user
+                        // exits via lazygit's own `q`.
+                        if self.lazygit.is_some() {
+                            let bytes = key_to_bytes(&key);
+                            if !bytes.is_empty() {
+                                // `as_mut().unwrap()` is justified by the
+                                // is_some() check above; no race because
+                                // we're on a single thread here.
+                                let lg = self.lazygit.as_mut().unwrap();
+                                lg.writer.write_all(&bytes)?;
+                                lg.writer.flush()?;
+                            }
+                            continue;
+                        }
+
+                        if is_lazygit_key(&key) {
+                            self.open_lazygit()?;
+                            continue;
                         }
                         // Check focus shortcuts BEFORE forwarding to the
                         // child. Tab would otherwise be encoded as `\t`
@@ -299,6 +417,60 @@ impl App {
         // user telling us "yes, I see this one; don't auto-yank me here
         // again next idle cycle."
         self.attention_queue.retain(|&idx| idx != self.focused);
+        // Refresh dirty: the user may have made commits in another
+        // terminal since the last time we focused this session.
+        self.refresh_session_dirty(self.focused);
+    }
+
+    /// Refresh `dirty` for one session by re-running `git status`.
+    /// Synchronous — fine for low-frequency triggers (focus change,
+    /// lazygit close). Don't put this on the per-tick hot path.
+    fn refresh_session_dirty(&mut self, idx: usize) {
+        // Compute first (immutable borrow ends with the call return),
+        // then store. Sequencing the borrows like this sidesteps E0502.
+        let dirty = is_dirty(&self.sessions[idx].cwd);
+        self.sessions[idx].dirty = dirty;
+    }
+
+    /// Spawn a lazygit child scoped to the focused session's cwd. No-op
+    /// if a lazygit pane is already open.
+    fn open_lazygit(&mut self) -> Result<()> {
+        if self.lazygit.is_some() {
+            return Ok(());
+        }
+        let size = self.terminal.size()?;
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        let focused = self.focused;
+        let cwd = self.sessions[focused].cwd.clone();
+        self.lazygit = Some(LazygitPane::spawn(&cwd, regions.terminal_inner, focused)?);
+        Ok(())
+    }
+
+    /// If the lazygit pane's reader thread signaled exit, drop the pane
+    /// and refresh the underlying session's dirty flag (commits made
+    /// inside lazygit would otherwise leave the marker stale).
+    fn check_lazygit_exit(&mut self) {
+        let should_close = self
+            .lazygit
+            .as_ref()
+            .map(|lg| lg.exited.load(Ordering::Acquire))
+            .unwrap_or(false);
+        if !should_close {
+            return;
+        }
+        // `Option::take` consumes the inner value, leaving None behind.
+        // Doing this in a `if let Some(...) = take()` block bundles the
+        // ownership transfer with the conditional cleanly.
+        if let Some(mut lg) = self.lazygit.take() {
+            // Belt-and-suspenders: the child should already be dead
+            // (that's how we got the EOF signal), but call kill anyway
+            // in case the reader thread saw a non-EOF error.
+            let _ = lg.child.kill();
+            let session_idx = lg.for_session;
+            if session_idx < self.sessions.len() {
+                self.refresh_session_dirty(session_idx);
+            }
+        }
     }
 
     /// Drain all pending hook events and fold them into per-session state.
@@ -354,6 +526,11 @@ impl App {
     /// needs the user's input. That would yank them off something they
     /// were about to respond to.
     fn maybe_auto_focus(&mut self) {
+        // Suppressed while lazygit is up — we never want to yank the
+        // user out of a modal pane they intentionally opened.
+        if self.lazygit.is_some() {
+            return;
+        }
         // Threshold gate.
         if self.last_input_at.elapsed() < Duration::from_millis(300) {
             return;
@@ -384,6 +561,7 @@ impl App {
             }
             self.focused = idx;
             self.sessions[idx].pinged = false;
+            self.refresh_session_dirty(idx);
             return;
         }
     }
@@ -408,8 +586,14 @@ impl App {
         let focused = &self.sessions[self.focused];
         let cwd_str = focused.cwd.display().to_string();
         let branch = focused.branch.as_deref();
-        let title = format!(" {} ", focused.name);
-        let parser = Arc::clone(&focused.parser);
+        let dirty = focused.dirty;
+        // When lazygit is up, it owns the terminal pane: render its
+        // parser with a " lazygit " title instead of the session's.
+        let (title, parser) = if let Some(lg) = &self.lazygit {
+            (String::from(" lazygit "), Arc::clone(&lg.parser))
+        } else {
+            (format!(" {} ", focused.name), Arc::clone(&focused.parser))
+        };
 
         self.terminal.draw(|frame| {
             let regions = compute_regions(frame.area());
@@ -438,6 +622,7 @@ impl App {
                 status_bar::StatusBar {
                     cwd: &cwd_str,
                     branch,
+                    dirty,
                 },
                 regions.status,
             );
@@ -465,10 +650,31 @@ impl App {
                 })?;
             }
         }
+        // Resize the lazygit pane too, if any — it draws into the same
+        // inner rect so a host resize while lazygit is open must propagate.
+        if let Some(lg) = self.lazygit.as_mut() {
+            let mut parser = lg.parser.lock().unwrap();
+            let (rows, cols) = parser.screen().size();
+            if rows != inner.height || cols != inner.width {
+                parser.set_size(inner.height, inner.width);
+                lg.master.resize(PtySize {
+                    rows: inner.height,
+                    cols: inner.width,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })?;
+            }
+        }
         Ok(())
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        // Kill the lazygit child first if one's running — otherwise it
+        // can linger as an orphan attached to the host terminal once we
+        // tear down raw mode.
+        if let Some(mut lg) = self.lazygit.take() {
+            let _ = lg.child.kill();
+        }
         for s in &mut self.sessions {
             let _ = s.child.kill();
         }
@@ -496,6 +702,10 @@ fn is_focus_next(key: &KeyEvent) -> bool {
 
 fn is_focus_prev(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left
+}
+
+fn is_lazygit_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(3)
 }
 
 /// Translate a crossterm `KeyEvent` into the byte sequence a terminal
@@ -574,6 +784,18 @@ fn compute_regions(area: Rect) -> Regions {
 // ============================================================
 // Helpers: git, args, main
 // ============================================================
+
+/// Quick dirty check: `git status --porcelain` prints one line per
+/// changed file. Empty stdout ⇒ clean. We don't distinguish staged vs.
+/// unstaged here — the marker is just a "there's work here" signal.
+fn is_dirty(cwd: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(cwd)
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
 
 fn current_branch(cwd: &Path) -> Option<String> {
     let output = std::process::Command::new("git")

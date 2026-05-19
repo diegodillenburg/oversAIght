@@ -17,6 +17,10 @@ pub struct StatusBar<'a> {
     /// `Option<&str>` rather than `Option<String>` — we never need to own
     /// it here; App owns the canonical String and lends us a view.
     pub branch: Option<&'a str>,
+    /// Working tree dirty (uncommitted changes)? Renders as a yellow `•`
+    /// suffix after the branch when true. We only show it when `branch`
+    /// is `Some` — a dirty marker without a branch context would be noise.
+    pub dirty: bool,
 }
 
 impl<'a> Widget for StatusBar<'a> {
@@ -30,6 +34,12 @@ impl<'a> Widget for StatusBar<'a> {
         if let Some(branch) = self.branch {
             spans.push(Span::raw("  ·  "));
             spans.push(Span::styled(branch, Style::default().fg(Color::Magenta)));
+            if self.dirty {
+                // Tight spacing so the bullet reads as part of the
+                // branch token, not a separate field.
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled("•", Style::default().fg(Color::Yellow)));
+            }
         }
 
         Paragraph::new(Line::from(spans))
