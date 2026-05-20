@@ -17,6 +17,7 @@
 //   Ctrl-Q          exit
 //   Tab             cycle focus forward
 //   Alt+Left        cycle focus backward
+//   F1              maximize/restore the sidebar (hides the terminal pane)
 //   F2              rename focused session (modal prompt)
 //   F3              open lazygit scoped to the focused session's cwd
 //   F4              open a path prompt to spawn a new session
@@ -481,6 +482,12 @@ struct App {
     /// Expires ~3s after creation. pending_kill outranks it; modal
     /// prompts also override.
     toast: Option<(Instant, String)>,
+
+    // -- F1 sidebar maximize --
+    /// When `true`, the sidebar expands to fill the body and the
+    /// terminal pane isn't rendered. PTYs keep running in the
+    /// background; flipping back snaps to the live Claude state.
+    sidebar_maximized: bool,
 }
 
 impl App {
@@ -515,7 +522,8 @@ impl App {
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
         let size = terminal.size()?;
-        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        // At startup sidebar is never maximized; pass false explicitly.
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height), false);
 
         // Hook server first — we need its port for the child env vars.
         let (event_tx, event_rx) = mpsc::channel();
@@ -556,6 +564,7 @@ impl App {
             pending_kill: None,
             prompt: None,
             toast: None,
+            sidebar_maximized: false,
         })
     }
 
@@ -630,6 +639,11 @@ impl App {
                             continue;
                         }
 
+                        if is_maximize_key(&key) {
+                            // Toggle the sidebar's full-body mode.
+                            self.sidebar_maximized = !self.sidebar_maximized;
+                            continue;
+                        }
                         if is_lazygit_key(&key) {
                             self.open_lazygit()?;
                             continue;
@@ -915,8 +929,13 @@ impl App {
         if self.lazygit.is_some() {
             return Ok(());
         }
+        // Auto-restore the terminal pane if the sidebar is maximized —
+        // lazygit needs the terminal area to render into.
+        self.sidebar_maximized = false;
         let size = self.terminal.size()?;
-        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        // Use the un-maximized layout (false) so lazygit gets the real
+        // terminal_inner regardless of the previous max state.
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height), false);
         let focused = self.focused;
         let cwd = self.sessions[focused].cwd.clone();
         self.lazygit = Some(LazygitPane::spawn(&cwd, regions.terminal_inner, focused)?);
@@ -933,7 +952,9 @@ impl App {
     /// bare (Claude requires the trust dialog before --worktree works).
     fn open_new_session_at(&mut self, cwd: PathBuf, name_opt: Option<String>) -> Result<()> {
         let size = self.terminal.size()?;
-        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        // PTY sizing always uses the un-maximized layout — the PTY
+        // tracks its real eventual rect.
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height), false);
         let uuid = next_session_id();
         // `name_opt.unwrap_or_else(|| uuid.clone())` is the canonical
         // way to "use this value, or compute a default lazily". The
@@ -1463,9 +1484,12 @@ impl App {
         } else {
             (format!(" {} ", focused.name), Arc::clone(&focused.parser))
         };
+        // Capture before the draw closure so we can branch on it
+        // without borrowing self mutably twice.
+        let sidebar_maximized = self.sidebar_maximized;
 
         self.terminal.draw(|frame| {
-            let regions = compute_regions(frame.area());
+            let regions = compute_regions(frame.area(), sidebar_maximized);
 
             // --- Sidebar ---
             frame.render_widget(
@@ -1473,18 +1497,21 @@ impl App {
                 regions.sidebar,
             );
 
-            // --- Terminal pane chrome + content ---
-            frame.render_widget(
-                Block::default()
-                    .title(title.as_str())
-                    .borders(Borders::ALL),
-                regions.terminal_outer,
-            );
-            let parser = parser.lock().unwrap();
-            frame.render_widget(
-                PseudoTerminal::new(parser.screen()),
-                regions.terminal_inner,
-            );
+            // --- Terminal pane chrome + content (skipped when the
+            // sidebar is maximized; PTY keeps running in the bg) ---
+            if !sidebar_maximized {
+                frame.render_widget(
+                    Block::default()
+                        .title(title.as_str())
+                        .borders(Borders::ALL),
+                    regions.terminal_outer,
+                );
+                let parser = parser.lock().unwrap();
+                frame.render_widget(
+                    PseudoTerminal::new(parser.screen()),
+                    regions.terminal_inner,
+                );
+            }
 
             // --- Status bar ---
             // --- Status row (always the normal status bar; modal
@@ -1581,7 +1608,9 @@ impl App {
     /// background session looks correct the instant the user focuses it.
     fn sync_size(&mut self) -> Result<()> {
         let size = self.terminal.size()?;
-        let regions = compute_regions(Rect::new(0, 0, size.width, size.height));
+        // PTYs track the *un-maximized* terminal_inner so a host
+        // resize while the sidebar is maximized doesn't desync them.
+        let regions = compute_regions(Rect::new(0, 0, size.width, size.height), false);
         let inner = regions.terminal_inner;
         for s in &mut self.sessions {
             let mut parser = s.parser.lock().unwrap();
@@ -1666,6 +1695,10 @@ fn is_lazygit_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(3)
 }
 
+fn is_maximize_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::F(1)
+}
+
 fn is_rename_key(key: &KeyEvent) -> bool {
     key.code == KeyCode::F(2)
 }
@@ -1728,10 +1761,10 @@ struct Regions {
     keys: Rect,
 }
 
-fn compute_regions(area: Rect) -> Regions {
-    // Three vertical rows now: body (top, takes the slack), status (1),
-    // keys (1). Adding the keys row shrinks the body's height by 1,
-    // which the terminal_inner inherits automatically.
+fn compute_regions(area: Rect, sidebar_maximized: bool) -> Regions {
+    // Three vertical rows: body (top, takes the slack), status (1),
+    // keys (1). Adding the keys row shrinks body by 1, terminal_inner
+    // inherits that automatically.
     let vert = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1744,6 +1777,8 @@ fn compute_regions(area: Rect) -> Regions {
     let status = vert[1];
     let keys = vert[2];
 
+    // Always compute the un-maximized horizontal split so the PTY can
+    // track its eventual size even while we're not drawing the pane.
     let horiz = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(30), Constraint::Min(20)])
@@ -1757,8 +1792,14 @@ fn compute_regions(area: Rect) -> Regions {
         height: terminal_outer.height.saturating_sub(2),
     };
 
+    // When the sidebar is maximized, the sidebar consumes the full
+    // body; terminal rects are still returned with their would-be
+    // size so sync_size can keep PTYs sized correctly in the
+    // background (avoids a snap-resize on un-maximize).
+    let sidebar = if sidebar_maximized { body } else { horiz[0] };
+
     Regions {
-        sidebar: horiz[0],
+        sidebar,
         terminal_outer,
         terminal_inner,
         status,
@@ -1774,6 +1815,9 @@ fn key_hints_line() -> ratatui::text::Line<'static> {
     let sep = " · ";
     Line::from(vec![
         Span::raw(" "),
+        Span::styled("F1", key),
+        Span::raw(" max"),
+        Span::raw(sep),
         Span::styled("F2", key),
         Span::raw(" rename"),
         Span::raw(sep),
