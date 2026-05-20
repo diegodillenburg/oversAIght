@@ -58,10 +58,12 @@ When oversaight spawns `claude`, it:
 | Hook | Status after |
 |---|---|
 | `UserPromptSubmit` | Working (cyan dot) |
+| `PreToolUse` | Working (cyan dot) |
+| `PostToolUse` | Working (cyan dot) |
 | `Notification` | Needs input (yellow dot) |
 | `Stop` | Idle (gray dot) |
 
-`Notification` fires both for permission prompts and end-of-turn idle waits — both are surfaced the same way for now.
+`Notification` fires both for permission prompts and end-of-turn idle waits — both surface the same way. `PreToolUse`/`PostToolUse` pull the dot back to cyan as soon as Claude resumes after a permission approval, so the yellow doesn't persist through the rest of the turn.
 
 ## Sanity check
 
@@ -84,12 +86,6 @@ curl -s -v -X POST --data-binary '{"session_id":"x","hook_event_name":"Notificat
 ## Known limitations of the current state machine
 
 These are intentional rough edges for the M2 minimum. Each has a clear polish path; none of them block daily use.
-
-### Yellow dot persists after permission approval
-
-When Claude pauses for a permission prompt, `Notification` fires and the dot goes yellow. When you approve, Claude resumes work — but no hook fires for "permission granted," so the dot stays yellow until the final `Stop` arrives at end-of-turn.
-
-*Polish path:* hook `PreToolUse` (flip back to Working before each tool call) and/or `PostToolUse` (back to Working between tool calls). This gives a proper mid-turn cyan/yellow/cyan rhythm.
 
 ### ~50–300ms perceived lag on state changes
 

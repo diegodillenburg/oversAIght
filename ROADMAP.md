@@ -28,7 +28,7 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [ ] **M7 — Polish.** Backlog of small UX & safety fixes:
   - [x] **F4 path prompt.** Modal input pre-filled with the focused session's cwd; full line-editor (Backspace/Del/arrows/Home/End/Ctrl-A/E/U/W); `Tab` autocompletes to longest common dir prefix; `Enter` validates (tilde-expand + canonicalize + is_dir) and spawns; `Esc` cancels. _(Match-list-on-ambiguity is still future polish.)_
   - **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
-  - **Mid-turn cyan.** Hook `PreToolUse`/`PostToolUse` so the yellow NeedsInput dot doesn't persist through the rest of the turn after permission approval.
+  - [x] **Mid-turn cyan.** `PreToolUse`/`PostToolUse` flip the dot back to cyan as soon as Claude resumes after a permission approval, so yellow doesn't linger through the rest of the turn.
   - **Dead-resume detection.** Shortly after spawn, check whether `claude --resume <id>` exited immediately (stale id); on failure, retry as a fresh spawn.
   - **Debounced focus persistence.** Save `last_focused` on change (debounced ~1s), not only on `cleanup()`, so SIGKILL still preserves where you were.
   - **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).

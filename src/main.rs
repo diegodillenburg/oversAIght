@@ -1317,6 +1317,13 @@ impl App {
                 "Notification" => sidebar::Status::NeedsInput,
                 "Stop" => sidebar::Status::Idle,
                 "UserPromptSubmit" => sidebar::Status::Working,
+                // PreToolUse fires before each tool call, PostToolUse
+                // after it completes. Both flip back to Working so a
+                // permission Notification doesn't leave us yellow for
+                // the rest of the turn — once Claude resumes after
+                // user approval, the next tool's PreToolUse pulls us
+                // back to cyan within a single tick.
+                "PreToolUse" | "PostToolUse" => sidebar::Status::Working,
                 _ => prev,
             };
             self.sessions[idx].status = new_status;
