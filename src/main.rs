@@ -1402,15 +1402,22 @@ impl App {
         // this *outside* `terminal.draw(...)` because that call mutably
         // borrows `self.terminal` — we can't also borrow `self.sessions`
         // through `&self` during the same call.
+        // Build the sidebar rows. We pass owned strings now so the
+        // widget doesn't have to deal with lifetimes; allocations per
+        // frame are negligible for the small N of sessions.
         let rows: Vec<sidebar::SessionRow> = self
             .sessions
             .iter()
             .enumerate()
             .map(|(i, s)| sidebar::SessionRow {
-                name: &s.name,
+                name: s.name.clone(),
                 status: s.status,
                 focused: i == self.focused,
                 pinged: s.pinged,
+                branch: s.branch.clone(),
+                dirty: s.dirty,
+                cwd_short: shorten_home(&s.effective_cwd()),
+                dev_port: s.dev.as_ref().map(|d| d.port),
             })
             .collect();
 
@@ -1732,7 +1739,7 @@ fn compute_regions(area: Rect) -> Regions {
 
     let horiz = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(24), Constraint::Min(20)])
+        .constraints([Constraint::Length(30), Constraint::Min(20)])
         .split(body);
 
     let terminal_outer = horiz[1];

@@ -1,31 +1,47 @@
 //! Sidebar listing the open Claude sessions.
 //!
-//! Each row reflects three things at once:
-//!   - the session's status (dot color from Status::dot_color)
-//!   - whether it's the focused session (background highlight)
-//!   - whether it pinged while not focused (yellow star + bold name)
+//! Each session renders as 3 lines + 1 blank separator:
+//!   1. `<marker> <dot> <name> [★]`   — name + status dot
+//!   2. `<marker>     <branch> [•] [· dev:N]`  — git + dev runner state
+//!   3. `<marker>     <cwd-short>`     — where Claude is actually running
+//!
+//! Focused session: `<marker>` is a cyan `▌` on every line. Unfocused
+//! sessions get a single space so the alignment stays steady. This
+//! replaces the M3-era background highlight, which colored over the
+//! status dot when its color happened to match (the idle gray vs.
+//! dark-gray bg collision flagged at M6).
 
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Widget},
+    widgets::{Block, Borders, Paragraph, Widget},
 };
 
-/// One row in the sidebar. We borrow strings rather than own them — the App
-/// keeps the canonical data, the widget just points at it for one render.
-pub struct SessionRow<'a> {
-    pub name: &'a str,
+/// One row in the sidebar. Owned strings — N is small, allocations
+/// per frame are cheap, and the lifetime parameter that used to thread
+/// through Sidebar<'a>/SessionRow<'a> made the new richer payload
+/// awkward to assemble.
+pub struct SessionRow {
+    pub name: String,
     pub status: Status,
-    /// `true` for exactly one row at a time — the visible terminal pane's
-    /// session. We highlight its row with a background fill.
     pub focused: bool,
-    /// `true` if a hook event landed for this session while it wasn't the
-    /// focused one. Cleared the moment the user Tabs to it. The visual is
-    /// a bold name + leading star, so the unfocused session can pull your
-    /// eye to itself without making noise.
+    /// `true` if a hook event landed for this session while it wasn't
+    /// the focused one. Cleared when the user Tabs to it.
     pub pinged: bool,
+    /// Current git branch, queried from the *effective* cwd (the
+    /// worktree dir for worktree sessions). For new worktree sessions
+    /// the worktree dir may not yet exist; this stays `None` until
+    /// the focus-change refresh fills it in.
+    pub branch: Option<String>,
+    /// Working tree has uncommitted changes.
+    pub dirty: bool,
+    /// Effective cwd, already passed through `shorten_home`. Owned so
+    /// the widget can render it without borrowing back to App.
+    pub cwd_short: String,
+    /// `Some(port)` while a dev runner is alive for this session.
+    pub dev_port: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +63,7 @@ impl Status {
 }
 
 pub struct Sidebar<'a> {
-    pub sessions: &'a [SessionRow<'a>],
+    pub sessions: &'a [SessionRow],
 }
 
 impl<'a> Widget for Sidebar<'a> {
@@ -56,41 +72,89 @@ impl<'a> Widget for Sidebar<'a> {
             .title(" Sessions ")
             .borders(Borders::ALL);
 
-        // Switched from Paragraph to List in M3. The crucial reason:
-        // `ListItem::style` colors the *entire row width* (including
-        // padding past the text), which is what we need for a focused-row
-        // background highlight. A Line's style only colors its spans.
-        let items: Vec<ListItem> = self
-            .sessions
-            .iter()
-            .map(|row| {
-                let mut spans = vec![
-                    Span::styled("●", Style::default().fg(row.status.dot_color())),
-                    Span::raw(" "),
-                ];
+        let marker_style = Style::default().fg(Color::Cyan);
+        let dim = Style::default().fg(Color::DarkGray);
 
-                // Pinged-but-not-focused decorations: yellow star + bold
-                // name. We deliberately skip these when focused — once
-                // you're looking at it, the ping marker would just be
-                // visual noise.
-                if row.pinged && !row.focused {
-                    spans.push(Span::styled("★ ", Style::default().fg(Color::Yellow)));
+        let mut lines: Vec<Line> = Vec::new();
+        let last_idx = self.sessions.len().saturating_sub(1);
+
+        for (i, row) in self.sessions.iter().enumerate() {
+            // Left-edge focus marker. The `▌` (left half block) is
+            // standard in terminal UIs for "active item" and survives
+            // most fonts; the unfocused case is a single space so the
+            // following content stays column-aligned regardless.
+            let marker = if row.focused { "▌" } else { " " };
+            // 4-cell gutter past the marker: " ● " on line 1 has the
+            // dot + spaces taking 3 cells; lines 2 and 3 indent the
+            // same width so secondary info sits under the name.
+            let indent = "   ";
+
+            // --- Line 1: marker · dot · name · [★] ---
+            let name_style = if row.pinged && !row.focused {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let mut name_spans = vec![
+                Span::styled(marker, marker_style),
+                Span::raw(" "),
+                Span::styled("●", Style::default().fg(row.status.dot_color())),
+                Span::raw(" "),
+                Span::styled(row.name.clone(), name_style),
+            ];
+            if row.pinged && !row.focused {
+                name_spans.push(Span::raw(" "));
+                name_spans.push(Span::styled("★", Style::default().fg(Color::Yellow)));
+            }
+            lines.push(Line::from(name_spans));
+
+            // --- Line 2: marker · indent · branch [•] [· dev:N] ---
+            let mut info_spans: Vec<Span> = vec![
+                Span::styled(marker, marker_style),
+                Span::raw(indent),
+            ];
+            let mut has_branch = false;
+            if let Some(b) = &row.branch {
+                info_spans.push(Span::styled(
+                    b.clone(),
+                    Style::default().fg(Color::Magenta),
+                ));
+                if row.dirty {
+                    // Tight bullet right after the branch — reads as
+                    // part of the same token, like a git status hint.
+                    info_spans.push(Span::raw(" "));
+                    info_spans.push(Span::styled(
+                        "•",
+                        Style::default().fg(Color::Yellow),
+                    ));
                 }
-                let name_style = if row.pinged && !row.focused {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                spans.push(Span::styled(row.name, name_style));
-
-                let mut item = ListItem::new(Line::from(spans));
-                if row.focused {
-                    item = item.style(Style::default().bg(Color::DarkGray));
+                has_branch = true;
+            }
+            if let Some(port) = row.dev_port {
+                if has_branch {
+                    info_spans.push(Span::raw(" · "));
                 }
-                item
-            })
-            .collect();
+                info_spans.push(Span::styled(
+                    format!("dev:{}", port),
+                    Style::default().fg(Color::Green),
+                ));
+            }
+            lines.push(Line::from(info_spans));
 
-        List::new(items).block(block).render(area, buf);
+            // --- Line 3: marker · indent · short cwd ---
+            lines.push(Line::from(vec![
+                Span::styled(marker, marker_style),
+                Span::raw(indent),
+                Span::styled(row.cwd_short.clone(), dim),
+            ]));
+
+            // Blank line between sessions; skip after the last one
+            // so the trailing border doesn't get extra padding.
+            if i < last_idx {
+                lines.push(Line::raw(""));
+            }
+        }
+
+        Paragraph::new(lines).block(block).render(area, buf);
     }
 }
