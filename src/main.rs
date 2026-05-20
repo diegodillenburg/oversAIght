@@ -588,7 +588,7 @@ impl App {
             self.draw()?;
             self.sync_size()?;
 
-            if event::poll(Duration::from_millis(50))? {
+            if event::poll(Duration::from_millis(25))? {
                 match event::read()? {
                     Event::Key(key) => {
                         // Any key event counts as "user is actively here"
@@ -1370,7 +1370,7 @@ impl App {
             return;
         }
         // Threshold gate.
-        if self.last_input_at.elapsed() < Duration::from_millis(300) {
+        if self.last_input_at.elapsed() < Duration::from_millis(150) {
             return;
         }
         // If the focused session already needs the user, leave it be —
