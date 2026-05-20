@@ -24,12 +24,21 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [x] **M6 — Lifecycle.** Create (F4) / kill (F2, with confirm) / resume sessions in-app; persist cwds + last focus + claude session ids across restarts at `~/.cache/oversaight/state.json`.
 - [x] **M8 — Worktree spawn.** Second+ session at the same cwd spawns with `claude --worktree <name>` (sanitized from display name). First session per cwd stays bare so the trust dialog can run. Status bar shows the worktree dir + worktree branch; re-entering by name resumes dirty worktrees.
 - [x] **M9 — Dev runner toggle.** F5 toggles `bin/dev` / `npm run dev` / `yarn dev` for the focused session, allocates the next free port from 3000, opens the URL in a browser, and tracks the pgid so a second F5 (or session kill / oversaight exit) takes down the whole Foreman process tree.
-- [ ] **Sidebar redesign.** Two-or-three rows per session showing name + uuid, effective cwd, current branch + dirty, and dev runner port. Also fix the idle-grey dot being invisible on the focused-row background.
+- [x] **Sidebar redesign.** Three lines per session — name with status dot, branch + dirty + dev port, short cwd — with a cyan left-edge `▌` marking focus instead of a bg highlight that hid the idle dot.
 - [ ] **M7 — Polish.** Backlog of small UX & safety fixes:
   - [x] **F4 path prompt.** Modal input pre-filled with the focused session's cwd; full line-editor (Backspace/Del/arrows/Home/End/Ctrl-A/E/U/W); `Tab` autocompletes to longest common dir prefix; `Enter` validates (tilde-expand + canonicalize + is_dir) and spawns; `Esc` cancels. _(Match-list-on-ambiguity is still future polish.)_
-  - **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
   - [x] **Mid-turn cyan.** `PreToolUse`/`PostToolUse` flip the dot back to cyan as soon as Claude resumes after a permission approval, so yellow doesn't linger through the rest of the turn.
-  - **Dead-resume detection.** Shortly after spawn, check whether `claude --resume <id>` exited immediately (stale id); on failure, retry as a fresh spawn.
-  - **Debounced focus persistence.** Save `last_focused` on change (debounced ~1s), not only on `cleanup()`, so SIGKILL still preserves where you were.
-  - **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).
-  - **Multi-session exit confirm.** Optionally prompt on `Ctrl-Q` if any session is mid-Working — easy to fat-finger right now and lose context.
+  - [ ] **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
+  - [ ] **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).
+  - [ ] **Multi-session exit confirm.** Optionally prompt on `Ctrl-Q` if any session is mid-Working — easy to fat-finger right now and lose context.
+  - [ ] **Match-list on ambiguous Tab.** When F4 prompt's Tab can't progress past a shared prefix, surface the candidate dir names below the input so the user doesn't have to guess.
+  - [ ] **Toast on env activation hiccup.** Loud feedback if `OVERSAIGHT_AUX_PORTS` parsing fails (currently silent — bad value just disables the probe).
+  - [ ] **Configurable timings.** Expose the 150ms idle gate and 25ms tick via env vars (`OVERSAIGHT_AUTO_FOCUS_MS`, `OVERSAIGHT_TICK_MS`) so they can be tuned without rebuilds.
+  - [ ] **Dev runner stdio via PTY.** Current `Stdio::piped`→file redirection means short-lived runner crashes lose their output to stdio buffering. Spawning through a PTY makes the runner's stdout line-buffered and surfaces fast-fail diagnostics. (Hit during escolita troubleshooting — 0-byte log file when Foreman crashed inside ~50ms.)
+
+### Obsolete (kept for trace-ability)
+- ~~**Dead-resume detection.**~~ Was for stale `claude --resume <id>` at startup. Auto-restore was disabled (`M7: drop auto-restore of saved layout on startup`); we no longer pass `--resume` so a stale id can't fire.
+- ~~**Debounced focus persistence.**~~ Same reason — `last_focused` only matters if we restore on startup, which we don't.
+
+### Known external (not oversaight bugs)
+- **escolita `bin/rails tailwindcss:watch`** exits cleanly when launched via Ruby's `system(*cmd)` from the rake task; same command via `Open3.popen2e` stays in watch mode as expected. Reproduces outside oversaight (in a plain shell via bin/rails) — it's a tailwindcss-rails / Ruby `system` interaction, not the wrapper.
