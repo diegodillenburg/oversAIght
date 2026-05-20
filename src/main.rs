@@ -1416,7 +1416,7 @@ impl App {
                 pinged: s.pinged,
                 branch: s.branch.clone(),
                 dirty: s.dirty,
-                cwd_short: shorten_home(&s.effective_cwd()),
+                cwd_short: short_cwd(&s.effective_cwd()),
                 dev_port: s.dev.as_ref().map(|d| d.port),
             })
             .collect();
@@ -1959,6 +1959,38 @@ fn longest_common_prefix(strings: &[String]) -> String {
         }
     }
     prefix
+}
+
+/// Sidebar-friendly cwd: collapses the middle of the path. For a
+/// plain project dir this is `~/.../<basename>`. For a worktree we
+/// keep both the project name and the worktree name so you can tell
+/// which repo + which worktree at a glance — e.g.
+/// `~/.../escolita/test`.
+fn short_cwd(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let prefix = match std::env::var_os("HOME") {
+        Some(home) if path.starts_with(&PathBuf::from(&home)) => "~/...",
+        _ => "...",
+    };
+
+    // Worktree pattern: ".../<project>/.claude/worktrees/<wt>". Pull
+    // out both pieces so the row reads "<prefix>/<project>/<wt>".
+    if let Some(idx) = s.find("/.claude/worktrees/") {
+        let project = s[..idx].rsplit('/').next().unwrap_or("");
+        let wt = s[idx + "/.claude/worktrees/".len()..]
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !project.is_empty() && !wt.is_empty() {
+            return format!("{}/{}/{}", prefix, project, wt);
+        }
+    }
+
+    // Plain dir: just the basename.
+    if let Some(name) = path.file_name() {
+        return format!("{}/{}", prefix, name.to_string_lossy());
+    }
+    s.into_owned()
 }
 
 /// Inverse of `expand_tilde`: if `path` is inside `$HOME`, return
