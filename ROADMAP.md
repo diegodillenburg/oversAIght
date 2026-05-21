@@ -28,7 +28,7 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
 - [ ] **M7 — Polish.** Backlog of small UX & safety fixes:
   - [x] **F4 path prompt.** Modal input pre-filled with the focused session's cwd; full line-editor (Backspace/Del/arrows/Home/End/Ctrl-A/E/U/W); `Tab` autocompletes to longest common dir prefix; `Enter` validates (tilde-expand + canonicalize + is_dir) and spawns; `Esc` cancels. _(Match-list-on-ambiguity is still future polish.)_
   - [x] **Mid-turn cyan.** `PreToolUse`/`PostToolUse` flip the dot back to cyan as soon as Claude resumes after a permission approval, so yellow doesn't linger through the rest of the turn.
-  - [ ] **`Drop for App`.** Restore raw mode + alt screen on panic, not just on graceful `cleanup()` — fixes the "stuck terminal needs `reset` from another shell" rough edge flagged in HOOKS.md back in M2.
+  - [x] **`Drop for App`.** Restores raw mode + alt screen on every exit path (including panic). Also upgrades the per-session teardown from SIGKILL to SIGTERM-with-grace-period so Claude's auto-cleanup of clean worktrees actually runs.
   - [ ] **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).
   - [ ] **Multi-session exit confirm.** Optionally prompt on `Ctrl-Q` if any session is mid-Working — easy to fat-finger right now and lose context.
   - [ ] **Match-list on ambiguous Tab.** When F4 prompt's Tab can't progress past a shared prefix, surface the candidate dir names below the input so the user doesn't have to guess.

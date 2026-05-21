@@ -1643,31 +1643,86 @@ impl App {
         Ok(())
     }
 
-    fn cleanup(&mut self) -> Result<()> {
-        // Persist before killing — once we kill, last_focused is the
-        // most useful thing we can hand to the next launch.
+}
+
+/// Teardown runs on every drop — including when the stack unwinds
+/// because of a panic. That's the whole point of moving this out of
+/// the previous explicit `cleanup()` method: if `run` panicked we used
+/// to leave the host terminal in raw mode + alt screen, requiring a
+/// `reset` from another shell. Now the same Drop path runs whether
+/// `run` returned cleanly or unwound.
+///
+/// Drop can't return errors — we deliberately swallow them (`let _`).
+/// All ops here are idempotent and benign on failure: `kill` on a
+/// zombie pid is harmless, `disable_raw_mode` on an already-disabled
+/// terminal is a no-op, etc.
+impl Drop for App {
+    fn drop(&mut self) {
+        // Persist before killing — last_focused is the most useful
+        // thing we can hand to the next launch.
         self.save_state();
-        // Kill the lazygit child first if one's running — otherwise it
-        // can linger as an orphan attached to the host terminal once we
-        // tear down raw mode.
-        if let Some(mut lg) = self.lazygit.take() {
-            let _ = lg.child.kill();
-        }
+
+        // Dev runners go down via SIGTERM-to-pgid (Foreman propagates
+        // to its children). They don't need a grace period.
         for s in &mut self.sessions {
-            // M9: nuke any running dev tree before killing claude.
-            // The Foreman/`bin/dev` tree is detached from us, so it
-            // would otherwise outlive the session.
             if let Some(dev) = s.dev.as_ref() {
                 let pgid = dev.pgid();
                 unsafe {
                     libc::kill(-pgid, libc::SIGTERM);
                 }
             }
+        }
+
+        // Lazygit gets SIGKILL — it has no shutdown work worth waiting
+        // for, and a wedged lazygit would otherwise hold the terminal.
+        if let Some(mut lg) = self.lazygit.take() {
+            let _ = lg.child.kill();
+        }
+
+        // Claude sessions: SIGTERM first so each instance can run its
+        // own teardown — notably the worktree auto-cleanup that
+        // removes clean worktrees and their `worktree-<name>` branch.
+        // `Child::kill()` (which we use as a fallback below) sends
+        // SIGKILL and skips that cleanup entirely.
+        for s in &mut self.sessions {
+            if let Some(pid) = s.child.process_id() {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGTERM);
+                }
+            }
+        }
+
+        // Wait up to ~500ms for all Claude children to exit
+        // gracefully. Claude's cleanup is fast for clean worktrees
+        // (`git worktree remove` + `git branch -D`); dirty worktrees
+        // would normally prompt the user, but on SIGTERM Claude bails
+        // out of the prompt and *preserves* the dirty state — which
+        // is exactly the safe default we want.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let any_alive = self
+                .sessions
+                .iter_mut()
+                .any(|s| matches!(s.child.try_wait(), Ok(None)));
+            if !any_alive || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // SIGKILL stragglers — anyone that hadn't finished by the
+        // deadline gets the hard exit.
+        for s in &mut self.sessions {
             let _ = s.child.kill();
         }
-        disable_raw_mode()?;
-        execute!(io::stdout(), LeaveAlternateScreen)?;
-        Ok(())
+
+        // Restore terminal *last*. Doing it earlier would dump the
+        // user back to their shell with a frozen-looking process for
+        // up to 500ms; restoring after the wait means the moment the
+        // shell prompt comes back, oversaight is fully gone.
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
 }
 
@@ -2257,7 +2312,7 @@ fn main() -> Result<()> {
         startup.names,
         startup.last_focused,
     )?;
-    let result = app.run();
-    app.cleanup()?;
-    result
+    // App's Drop impl restores the terminal and saves state on every
+    // exit path — including panics. No explicit cleanup() needed.
+    app.run()
 }
