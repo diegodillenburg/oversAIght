@@ -507,6 +507,16 @@ struct App {
     /// arm this when `should_confirm_quit` returns true — i.e. at
     /// least one session is Working or NeedsInput.
     pending_quit: Option<Instant>,
+
+    // -- Tunable timings --
+    /// How long the user must be idle (no keystrokes) before
+    /// auto-focus kicks in. Default 150ms; override with
+    /// `OVERSAIGHT_AUTO_FOCUS_MS`.
+    auto_focus_ms: u64,
+    /// Main-loop poll timeout — the upper bound on how long we wait
+    /// for the next keystroke before redrawing / draining events.
+    /// Default 25ms; override with `OVERSAIGHT_TICK_MS`.
+    tick_ms: u64,
 }
 
 impl App {
@@ -585,6 +595,8 @@ impl App {
             toast: None,
             sidebar_maximized: false,
             pending_quit: None,
+            auto_focus_ms: parse_ms_env("OVERSAIGHT_AUTO_FOCUS_MS", 150),
+            tick_ms: parse_ms_env("OVERSAIGHT_TICK_MS", 25),
         })
     }
 
@@ -636,7 +648,7 @@ impl App {
             self.draw()?;
             self.sync_size()?;
 
-            if event::poll(Duration::from_millis(25))? {
+            if event::poll(Duration::from_millis(self.tick_ms))? {
                 match event::read()? {
                     Event::Key(key) => {
                         // Any key event counts as "user is actively here"
@@ -1499,8 +1511,8 @@ impl App {
         if self.lazygit.is_some() || self.prompt.is_some() {
             return;
         }
-        // Threshold gate.
-        if self.last_input_at.elapsed() < Duration::from_millis(150) {
+        // Threshold gate (configurable via OVERSAIGHT_AUTO_FOCUS_MS).
+        if self.last_input_at.elapsed() < Duration::from_millis(self.auto_focus_ms) {
             return;
         }
         // If the focused session already needs the user, leave it be —
@@ -2457,6 +2469,24 @@ fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     }
 }
 
+/// Parse a millisecond count from an optional string. Empty / garbage /
+/// `None` falls back to `default`. Floor at 1ms — a 0-timeout poll
+/// would peg CPU and a 0ms idle gate would auto-focus on every event.
+fn parse_ms(value: Option<&str>, default: u64) -> u64 {
+    let parsed = value
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default);
+    parsed.max(1)
+}
+
+/// Convenience wrapper: read `name` from the env and pass through
+/// `parse_ms`. Kept separate from `parse_ms` so tests don't have to
+/// touch the process env.
+fn parse_ms_env(name: &str, default: u64) -> u64 {
+    let raw = std::env::var(name).ok();
+    parse_ms(raw.as_deref(), default)
+}
+
 /// What we figured out at boot — parallel `cwds`/`resume_ids`/`names`
 /// plus the last focused index to restore.
 struct Startup {
@@ -2683,5 +2713,33 @@ mod tests {
         // F-keys aren't forwarded — empty bytes means "no-op forward".
         assert_eq!(key_to_bytes(&k(KeyCode::F(1))), Vec::<u8>::new());
         assert_eq!(key_to_bytes(&k(KeyCode::F(12))), Vec::<u8>::new());
+    }
+
+    // ---- parse_ms ----
+
+    #[test]
+    fn parse_ms_basic() {
+        assert_eq!(parse_ms(Some("150"), 25), 150);
+        assert_eq!(parse_ms(Some("300"), 25), 300);
+    }
+
+    #[test]
+    fn parse_ms_trims_whitespace() {
+        assert_eq!(parse_ms(Some(" 200 "), 25), 200);
+        assert_eq!(parse_ms(Some("\t75\n"), 25), 75);
+    }
+
+    #[test]
+    fn parse_ms_falls_back_to_default() {
+        assert_eq!(parse_ms(None, 25), 25);
+        assert_eq!(parse_ms(Some(""), 25), 25);
+        assert_eq!(parse_ms(Some("abc"), 25), 25);
+        assert_eq!(parse_ms(Some("-1"), 25), 25); // negatives don't parse as u64
+    }
+
+    #[test]
+    fn parse_ms_floors_at_one() {
+        // 0 would peg CPU on the poll loop / auto-focus every event.
+        assert_eq!(parse_ms(Some("0"), 25), 1);
     }
 }
