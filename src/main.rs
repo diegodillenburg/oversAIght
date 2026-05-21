@@ -546,6 +546,14 @@ struct App {
     /// Other sessions still notify independently. Default 30s;
     /// override with `OVERSAIGHT_NOTIFY_THROTTLE_SECS`.
     notify_throttle_secs: u64,
+    /// AppUserModelID for the toast notifier. Toasts only display
+    /// when Windows recognizes the AUMID as registered; the default
+    /// (`Microsoft.Windows.Explorer`) is universally registered but
+    /// shows toasts attributed to "File Explorer". Override with
+    /// `OVERSAIGHT_NOTIFY_AUMID` to use Ubuntu's, Windows Terminal's,
+    /// or any registered AUMID — `powershell.exe -NoProfile -Command
+    /// "Get-StartApps | ForEach-Object { $_.AppID }"` lists them all.
+    notify_aumid: String,
 }
 
 impl App {
@@ -660,6 +668,8 @@ impl App {
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(30),
+            notify_aumid: std::env::var("OVERSAIGHT_NOTIFY_AUMID")
+                .unwrap_or_else(|_| "Microsoft.Windows.Explorer".to_string()),
         })
     }
 
@@ -1599,7 +1609,11 @@ impl App {
         }
         let name = self.sessions[idx].name.clone();
         self.sessions[idx].last_toast_at = Some(now);
-        windows_toast("oversaight", &format!("{} needs your attention", name));
+        windows_toast(
+            &self.notify_aumid,
+            "oversaight",
+            &format!("{} needs your attention", name),
+        );
     }
 
     /// M4 core: if the user has been idle for >300ms and there's a
@@ -2571,48 +2585,49 @@ fn should_notify(
     true
 }
 
-/// Escape `&<>"'` for XML attribute/text contexts. We only ever feed
-/// `windows_toast` short strings (session names, fixed labels), so a
-/// hand-rolled escape is faster and dep-free vs pulling in an XML lib.
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
+/// Double single quotes for safe interpolation into a PowerShell
+/// single-quoted string literal — PS's only escape rule for them.
+fn ps_escape_single_quoted(s: &str) -> String {
+    s.replace('\'', "''")
 }
 
 /// Fire a native Windows toast notification by shelling out to
 /// `powershell.exe`. Fire-and-forget — spawned detached with all
-/// stdio to /dev/null, never waited on. Two improvements over the
-/// naive version:
+/// stdio to /dev/null, never waited on. Three improvements over the
+/// naive version we shipped first:
 ///
-///   1. Foreground-window guard. We P/Invoke `GetForegroundWindow` +
-///      `GetWindowThreadProcessId` from PowerShell, look up the owning
-///      process name, and exit the script silently if it matches a
-///      known terminal (WindowsTerminal, wt, cmd, powershell, pwsh,
-///      wsl, wslhost). The caller's idle gate is a cheap pre-filter;
-///      this is the accurate "is the user actually at the terminal?"
-///      check. Combined cost: one powershell spawn per attempt.
+///   1. **Use `GetTemplateContent`** for the toast XML. The previous
+///      version did `New-Object Windows.Data.Xml.Dom.XmlDocument`
+///      after loading only the `ToastNotificationManager` assembly —
+///      `XmlDocument` lives in a *different* WinRT assembly, so the
+///      type wasn't visible to PS and `$xml` came back null. Cascading
+///      "you cannot call a method on a null-valued expression" errors
+///      meant the toast never actually displayed. `GetTemplateContent`
+///      returns a pre-loaded XmlDocument; no extra assembly load
+///      needed, no manual `LoadXml` parsing, no XML escaping.
 ///
-///   2. WinRT toast. The standard route, no BurntToast / wsl-notify-send
-///      dependency — works on a stock Windows 10/11.
-fn windows_toast(title: &str, body: &str) {
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
-        xml_escape(title),
-        xml_escape(body)
-    );
-    // One PS line: `{{` and `}}` are format!'s escapes for literal
-    // `{` and `}`. The C# block (`public class W {{ … }}`) and the
-    // `if (…) {{ exit }}` both need them; `{}` is the XML placeholder.
+///   2. **`Microsoft.Windows.Explorer` AUMID.** Windows requires the
+///      AppUserModelID to be *registered* (via a Start Menu shortcut
+///      with `System.AppUserModel.ID`) for `ToastNotifier.Show()` to
+///      actually render. Our previous `'oversaight'` was made up
+///      and silently dropped. Using Explorer's well-known registered
+///      AUMID guarantees the toast displays. It does mean the toast
+///      is attributed to "File Explorer" in the Action Center — a
+///      future polish could install a shortcut to register our own.
+///
+///   3. **Foreground-window guard.** A P/Invoke to
+///      `GetForegroundWindow` + `GetWindowThreadProcessId` lets the
+///      script bail silently when the user is already in a terminal
+///      (WindowsTerminal/wt/cmd/powershell/pwsh/wsl/wslhost). The
+///      caller's idle gate is a cheap pre-filter; this is the
+///      accurate "are they at the terminal?" check.
+fn windows_toast(aumid: &str, title: &str, body: &str) {
+    let title_esc = ps_escape_single_quoted(title);
+    let body_esc = ps_escape_single_quoted(body);
+    let aumid_esc = ps_escape_single_quoted(aumid);
+    // One PS line. `{{`/`}}` are format!'s escapes for literal braces
+    // — the C# class body and the `if (…) {{ exit }}` use them; the
+    // three `{}` are the PS-string-escaped title, body, and AUMID.
     let ps = format!(
         "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W {{ [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); }}'; \
          $fgPid = 0; \
@@ -2621,11 +2636,15 @@ fn windows_toast(title: &str, body: &str) {
          $terms = @('WindowsTerminal','wt','cmd','powershell','pwsh','wsl','wslhost'); \
          if ($proc -and ($terms -contains $proc.ProcessName)) {{ exit }}; \
          [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null; \
-         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml('{}'); \
-         $t = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('oversaight').Show($t)",
-        xml
+         $tmpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+         $texts = $tmpl.GetElementsByTagName('text'); \
+         $texts.Item(0).InnerText = '{}'; \
+         $texts.Item(1).InnerText = '{}'; \
+         $t = [Windows.UI.Notifications.ToastNotification]::new($tmpl); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{}').Show($t)",
+        title_esc,
+        body_esc,
+        aumid_esc
     );
     let _ = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -2999,28 +3018,21 @@ mod tests {
         assert_eq!(parse_ms(Some("0"), 25), 1);
     }
 
-    // ---- xml_escape ----
+    // ---- ps_escape_single_quoted ----
 
     #[test]
-    fn xml_escape_passes_through_safe() {
-        assert_eq!(xml_escape("hello world"), "hello world");
-        assert_eq!(xml_escape("session-1"), "session-1");
+    fn ps_escape_passes_through_safe() {
+        assert_eq!(ps_escape_single_quoted("hello world"), "hello world");
+        assert_eq!(ps_escape_single_quoted("session-1"), "session-1");
+        // XML specials are safe in PS single-quoted context — no escaping.
+        assert_eq!(ps_escape_single_quoted("<a & b>"), "<a & b>");
     }
 
     #[test]
-    fn xml_escape_handles_specials() {
-        assert_eq!(xml_escape("a & b"), "a &amp; b");
-        assert_eq!(xml_escape("<tag>"), "&lt;tag&gt;");
-        assert_eq!(xml_escape(r#"he said "hi""#), "he said &quot;hi&quot;");
-        assert_eq!(xml_escape("it's"), "it&apos;s");
-    }
-
-    #[test]
-    fn xml_escape_multiple() {
-        assert_eq!(
-            xml_escape("<a href=\"x\">it's & 'fine'</a>"),
-            "&lt;a href=&quot;x&quot;&gt;it&apos;s &amp; &apos;fine&apos;&lt;/a&gt;"
-        );
+    fn ps_escape_doubles_single_quotes() {
+        assert_eq!(ps_escape_single_quoted("it's"), "it''s");
+        assert_eq!(ps_escape_single_quoted("'wrap'"), "''wrap''");
+        assert_eq!(ps_escape_single_quoted("''"), "''''");
     }
 
     // ---- should_notify ----
