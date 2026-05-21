@@ -30,7 +30,7 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
   - [x] **Mid-turn cyan.** `PreToolUse`/`PostToolUse` flip the dot back to cyan as soon as Claude resumes after a permission approval, so yellow doesn't linger through the rest of the turn.
   - [x] **`Drop for App`.** Restores raw mode + alt screen on every exit path (including panic). Also upgrades the per-session teardown from SIGKILL to SIGTERM-with-grace-period so Claude's auto-cleanup of clean worktrees actually runs.
   - [ ] **Reader-thread cleanup.** When a session is killed, ensure its reader thread actually exits (currently relies on PTY EOF — usually fine, but a wedged child can leak it).
-  - [ ] **Multi-session exit confirm.** Optionally prompt on `Ctrl-Q` if any session is mid-Working — easy to fat-finger right now and lose context.
+  - [x] **Multi-session exit confirm.** Ctrl-Q asks for confirmation when any session is mid-Working or NeedsInput (two-press, 3s window, any other key cancels). Idle-only setups still quit on the first press.
   - [ ] **Match-list on ambiguous Tab.** When F4 prompt's Tab can't progress past a shared prefix, surface the candidate dir names below the input so the user doesn't have to guess.
   - [ ] **Toast on env activation hiccup.** Loud feedback if `OVERSAIGHT_AUX_PORTS` parsing fails (currently silent — bad value just disables the probe).
   - [ ] **Configurable timings.** Expose the 150ms idle gate and 25ms tick via env vars (`OVERSAIGHT_AUTO_FOCUS_MS`, `OVERSAIGHT_TICK_MS`) so they can be tuned without rebuilds.

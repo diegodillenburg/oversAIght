@@ -488,6 +488,13 @@ struct App {
     /// terminal pane isn't rendered. PTYs keep running in the
     /// background; flipping back snaps to the live Claude state.
     sidebar_maximized: bool,
+
+    // -- Ctrl-Q exit confirm --
+    /// `Some(when)` while a Ctrl-Q quit-confirm is armed. Same
+    /// 3s-or-cancel-on-other-key pattern as `pending_kill`. We only
+    /// arm this when `should_confirm_quit` returns true — i.e. at
+    /// least one session is Working or NeedsInput.
+    pending_quit: Option<Instant>,
 }
 
 impl App {
@@ -565,6 +572,20 @@ impl App {
             prompt: None,
             toast: None,
             sidebar_maximized: false,
+            pending_quit: None,
+        })
+    }
+
+    /// Should Ctrl-Q ask for confirmation? Yes if any session is
+    /// mid-Working or waiting on user input — fat-fingering Ctrl-Q
+    /// there is how you lose context. Pure-Idle sessions exit
+    /// immediately without prompting.
+    fn should_confirm_quit(&self) -> bool {
+        self.sessions.iter().any(|s| {
+            matches!(
+                s.status,
+                sidebar::Status::Working | sidebar::Status::NeedsInput
+            )
         })
     }
 
@@ -582,6 +603,12 @@ impl App {
             if let Some(when) = self.pending_kill {
                 if when.elapsed() > Duration::from_secs(3) {
                     self.pending_kill = None;
+                }
+            }
+            // Same for quit-confirm.
+            if let Some(when) = self.pending_quit {
+                if when.elapsed() > Duration::from_secs(3) {
+                    self.pending_quit = None;
                 }
             }
             // Expire stale toasts on the same 3s budget.
@@ -608,7 +635,24 @@ impl App {
                         self.last_input_at = Instant::now();
 
                         if is_quit(&key) {
-                            return Ok(());
+                            // Confirm if any session is mid-Working or
+                            // awaiting input. Otherwise immediate exit.
+                            if !self.should_confirm_quit() {
+                                return Ok(());
+                            }
+                            let armed = self
+                                .pending_quit
+                                .map(|w| w.elapsed() <= Duration::from_secs(3))
+                                .unwrap_or(false);
+                            if armed {
+                                return Ok(());
+                            }
+                            self.pending_quit = Some(Instant::now());
+                            continue;
+                        }
+                        // Any non-Ctrl-Q key cancels the quit arm.
+                        if self.pending_quit.is_some() {
+                            self.pending_quit = None;
                         }
 
                         // Path-prompt takeover: when F4's prompt is open,
@@ -1460,9 +1504,27 @@ impl App {
         // Kill-confirm banner. Owned String here; we hand a borrowed
         // &str to the widget via `as_deref()` after the closure
         // captures it.
-        // Banner priority: active kill-confirm > transient toast.
-        // Both render in the same yellow-on-black slot in StatusBar.
-        let banner: Option<String> = if self.pending_kill.is_some() {
+        // Banner priority: quit-confirm > kill-confirm > toast.
+        // Quit outranks because it affects every session, not just
+        // the focused one. All render in the same yellow-on-black
+        // slot in StatusBar.
+        let banner: Option<String> = if self.pending_quit.is_some() {
+            let active = self
+                .sessions
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.status,
+                        sidebar::Status::Working | sidebar::Status::NeedsInput
+                    )
+                })
+                .count();
+            Some(format!(
+                " quit oversaight? Ctrl-Q again to confirm  ({} session{} mid-task)  any other key cancels ",
+                active,
+                if active == 1 { "" } else { "s" }
+            ))
+        } else if self.pending_kill.is_some() {
             Some(format!(
                 " kill {}? F6 to confirm  (any other key cancels) ",
                 focused.name
