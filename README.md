@@ -1,4 +1,6 @@
-# oversaight
+# oversAIght
+
+This is a mistake. What came before was a mistake, what follows most likely will remain a mistake.
 
 A terminal multiplexer purpose-built for orchestrating multiple Claude Code sessions in parallel. The session needing attention surfaces itself — no more Alt-Tab roulette across worktrees.
 
@@ -8,9 +10,9 @@ A terminal multiplexer purpose-built for orchestrating multiple Claude Code sess
 │▌    main • dev:3000       ││   ● Claude session here, fully interactive     │
 │▌    ~/.../my-app          ││                                                │
 │                           ││                                                │
-│  ●  experiment ★          ││                                                │
+│  ●  experiment *          ││                                                │
 │     worktree-experiment • ││                                                │
-│     ~/.../my-app/experiment│                                               │
+│     ~/../my-app/experiment││                                                │
 └───────────────────────────┘└────────────────────────────────────────────────┘
  /home/user/code/my-app  ·  main  •
  F1 max · F2 rename · F3 lazygit · F4 new · F5 dev · F6 kill · Tab next · …
