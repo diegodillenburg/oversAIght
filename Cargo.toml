@@ -3,6 +3,12 @@
 name = "oversaight"
 version = "0.1.0"
 edition = "2021"
+description = "TUI multiplexer for Claude Code sessions — worktree-aware spawning, dev-runner toggle, native Windows toasts for attention routing."
+license = "MIT"
+readme = "README.md"
+keywords = ["claude", "claude-code", "tui", "ratatui", "wsl"]
+categories = ["command-line-utilities", "development-tools"]
+authors = ["Diego Dillenburg Bueno"]
 
 [dependencies]
 # Error type that lets `?` work uniformly across different error sources.
