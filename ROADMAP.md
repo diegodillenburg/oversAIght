@@ -35,11 +35,11 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
   - [x] **Match-list on ambiguous Tab.** When F4 Tab can't advance past the shared prefix, the modal expands to list the matching dirs (capped at 8, "…and N more" overflow). List clears on any subsequent edit since it'd otherwise show stale candidates.
   - [x] **Toast on env activation hiccup.** Bad tokens in `OVERSAIGHT_AUX_PORTS` now surface in an initial startup toast (`OVERSAIGHT_AUX_PORTS: ignored bad value(s): foo, 70000`) so a typo doesn't quietly turn off the probe.
   - [x] **Configurable timings.** `OVERSAIGHT_AUTO_FOCUS_MS` and `OVERSAIGHT_TICK_MS` read once at App::new with sensible defaults (150 / 25) and a 1ms floor. Parsing factored into a testable `parse_ms` helper.
-  - [x] **Dev runner stdio via PTY.** Dev runners now spawn through a portable-pty PTY (200x24) so the child's stdio is line-buffered. A reader thread tees the master into the log file with `flush()` per chunk, so a fast-fail Foreman crash (the escolita 0-byte log case) now leaves usable diagnostic bytes on disk. portable-pty's `setsid` also gives us the pgid we need for the existing kill-tree logic.
+  - [x] **Dev runner stdio via PTY.** Dev runners now spawn through a portable-pty PTY (200x24) so the child's stdio is line-buffered. A reader thread tees the master into the log file with `flush()` per chunk, so a fast-fail Foreman crash leaves usable diagnostic bytes on disk instead of a 0-byte log. portable-pty's `setsid` also gives us the pgid we need for the existing kill-tree logic.
 
 ### Obsolete (kept for trace-ability)
 - ~~**Dead-resume detection.**~~ Was for stale `claude --resume <id>` at startup. Auto-restore was disabled (`M7: drop auto-restore of saved layout on startup`); we no longer pass `--resume` so a stale id can't fire.
 - ~~**Debounced focus persistence.**~~ Same reason — `last_focused` only matters if we restore on startup, which we don't.
 
 ### Known external (not oversaight bugs)
-- **escolita `bin/rails tailwindcss:watch`** exits cleanly when launched via Ruby's `system(*cmd)` from the rake task; same command via `Open3.popen2e` stays in watch mode as expected. Reproduces outside oversaight (in a plain shell via bin/rails) — it's a tailwindcss-rails / Ruby `system` interaction, not the wrapper.
+- **Rails `bin/rails tailwindcss:watch`** (tailwindcss-rails 2.7.x) exits silently when launched via Ruby's `system(*cmd)` inside the rake task; the same command stays alive via `Open3.popen2e`. Reproduces outside any wrapper, in a plain shell via `bin/rails` — it's an interaction between tailwindcss-rails and Ruby's `system`, not something this project causes or can fix.
