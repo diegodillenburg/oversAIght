@@ -425,6 +425,11 @@ struct PromptState {
     /// Most recent validation error (e.g. "not a directory"). Cleared
     /// on the next edit so the user knows their fix took.
     error: Option<String>,
+    /// Populated by Tab when autocomplete has multiple matches and
+    /// the LCP can't advance past what the user typed. Rendered as a
+    /// short candidate list below the input. Cleared on any subsequent
+    /// edit because the list is tied to the buffer at completion time.
+    matches: Vec<String>,
 }
 
 // ============================================================
@@ -1052,6 +1057,7 @@ impl App {
             buffer,
             cursor,
             error: None,
+            matches: Vec::new(),
         });
     }
 
@@ -1065,6 +1071,7 @@ impl App {
             buffer,
             cursor,
             error: None,
+            matches: Vec::new(),
         });
     }
 
@@ -1093,6 +1100,7 @@ impl App {
                             buffer: String::new(),
                             cursor: 0,
                             error: None,
+                            matches: Vec::new(),
                         });
                     }
                     Ok(_) => {
@@ -1149,6 +1157,17 @@ impl App {
                 p.error = None;
             }
         }
+        // Buffer-mutating keys also invalidate any cached match list
+        // (Tab populates the list; the next edit makes it stale).
+        let buffer_mutates = matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        );
+        if buffer_mutates {
+            if let Some(p) = self.prompt.as_mut() {
+                p.matches.clear();
+            }
+        }
 
         match key.code {
             KeyCode::Esc => {
@@ -1162,9 +1181,18 @@ impl App {
                     // Tab only autocompletes for path-style prompts.
                     // Rename has no FS to complete against — silent no-op.
                     if matches!(p.kind, PromptKind::NewSession) {
-                        if let Some(completed) = autocomplete_path(&p.buffer) {
-                            p.buffer = completed;
-                            p.cursor = p.buffer.len();
+                        match autocomplete_path(&p.buffer) {
+                            AutocompleteResult::Completed(s) => {
+                                p.buffer = s;
+                                p.cursor = p.buffer.len();
+                                p.matches.clear();
+                            }
+                            AutocompleteResult::Ambiguous(m) => {
+                                p.matches = m;
+                            }
+                            AutocompleteResult::None => {
+                                p.matches.clear();
+                            }
                         }
                     }
                 }
@@ -1535,10 +1563,21 @@ impl App {
         // M7 prompt state — when Some, we render a centered modal over
         // the rest of the UI. Snapshot here so the draw closure doesn't
         // need to re-borrow self while it already borrows terminal mutably.
-        let prompt_snapshot: Option<(PromptKind, String, usize, Option<String>)> = self
-            .prompt
-            .as_ref()
-            .map(|p| (p.kind.clone(), p.buffer.clone(), p.cursor, p.error.clone()));
+        let prompt_snapshot: Option<(
+            PromptKind,
+            String,
+            usize,
+            Option<String>,
+            Vec<String>,
+        )> = self.prompt.as_ref().map(|p| {
+            (
+                p.kind.clone(),
+                p.buffer.clone(),
+                p.cursor,
+                p.error.clone(),
+                p.matches.clone(),
+            )
+        });
         // When lazygit is up, it owns the terminal pane: render its
         // parser with a " lazygit " title instead of the session's.
         let (title, parser) = if let Some(lg) = &self.lazygit {
@@ -1598,19 +1637,25 @@ impl App {
 
             // --- Centered modal overlay (M7 v2) ---
             // Rendered last so it covers the underlying widgets. `Clear`
-            // wipes the cells underneath first so the modal looks solid
-            // rather than ghosting whatever was there before.
+            // wipes the cells underneath first so the modal looks solid.
             //
-            // Sizing: 50% of frame width capped at 80 cols (anything
-            // wider feels bloated). Height is 3 rows in the common case
-            // (top border + buffer + bottom border) and 4 when there's
-            // an error row to show. Compact like a vim cmdline rather
-            // than a Telescope picker.
-            if let Some((kind, buffer, cursor, error)) = prompt_snapshot {
+            // Sizing: 60% of frame width capped at 100 cols. Height is
+            // dynamic: 3 base (borders + buffer) + 1 if there's an
+            // error + N for the match list (capped at 8 rows + an
+            // "...and more" line). Keeps short prompts cmdline-tight
+            // and only expands when there's something to show.
+            if let Some((kind, buffer, cursor, error, matches)) = prompt_snapshot {
                 let frame_area = frame.area();
                 let modal_w =
                     (((frame_area.width as u32) * 60 / 100) as u16).min(100);
-                let modal_h = if error.is_some() { 4 } else { 3 };
+
+                const MAX_MATCH_ROWS: usize = 8;
+                let shown = matches.len().min(MAX_MATCH_ROWS);
+                let overflow_row = if matches.len() > shown { 1 } else { 0 };
+                let err_row = if error.is_some() { 1 } else { 0 };
+                let modal_h =
+                    (3 + err_row + shown + overflow_row) as u16;
+
                 let modal = centered_rect(frame_area, modal_w, modal_h);
                 frame.render_widget(Clear, modal);
 
@@ -1621,7 +1666,11 @@ impl App {
                 let inner = block.inner(modal);
                 frame.render_widget(block, modal);
 
-                // Line 1: the editable buffer, prefixed with ▸ .
+                // Track which inner row we're rendering next. Buffer is
+                // always at offset 0; error (if any) follows; then matches.
+                let mut row: u16 = 0;
+
+                // Buffer line.
                 let buffer_line_rect = Rect {
                     x: inner.x,
                     y: inner.y,
@@ -1632,23 +1681,64 @@ impl App {
                     Paragraph::new(format!(" ▸ {}", buffer)),
                     buffer_line_rect,
                 );
+                row += 1;
 
-                // Line 2 (if there's space and an error): error message.
-                if let (Some(err), true) = (&error, inner.height >= 2) {
-                    let err_rect = Rect {
+                // Error line (if any).
+                if let Some(err) = &error {
+                    if inner.height > row {
+                        let err_rect = Rect {
+                            x: inner.x,
+                            y: inner.y.saturating_add(row),
+                            width: inner.width,
+                            height: 1,
+                        };
+                        frame.render_widget(
+                            Paragraph::new(format!("   {}", err))
+                                .style(Style::default().fg(Color::Red)),
+                            err_rect,
+                        );
+                        row += 1;
+                    }
+                }
+
+                // Match list. Each row is "   <name>/" in dim color so
+                // it reads as a hint rather than competing with the
+                // input.
+                for m in matches.iter().take(shown) {
+                    if row >= inner.height {
+                        break;
+                    }
+                    let r = Rect {
                         x: inner.x,
-                        y: inner.y.saturating_add(1),
+                        y: inner.y.saturating_add(row),
                         width: inner.width,
                         height: 1,
                     };
                     frame.render_widget(
-                        Paragraph::new(format!("   {}", err))
-                            .style(Style::default().fg(Color::Red)),
-                        err_rect,
+                        Paragraph::new(format!("   {}/", m))
+                            .style(Style::default().fg(Color::DarkGray)),
+                        r,
+                    );
+                    row += 1;
+                }
+                if overflow_row == 1 && row < inner.height {
+                    let r = Rect {
+                        x: inner.x,
+                        y: inner.y.saturating_add(row),
+                        width: inner.width,
+                        height: 1,
+                    };
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            "   …and {} more",
+                            matches.len() - shown
+                        ))
+                        .style(Style::default().fg(Color::DarkGray)),
+                        r,
                     );
                 }
 
-                // Hardware cursor inside the modal. " ▸ " = 3 cells.
+                // Hardware cursor on the buffer row.
                 let chars_before = buffer[..cursor].chars().count();
                 let cursor_x = inner.x.saturating_add(3 + chars_before as u16);
                 frame.set_cursor_position(Position {
@@ -1656,9 +1746,6 @@ impl App {
                     y: inner.y,
                 });
 
-                // Silence unused-binding warnings if `kind` ends up only
-                // used for the title — `_ = kind;` would also work, but
-                // we DO use it via kind.title() above, so this is fine.
                 let _ = kind;
             }
         })?;
@@ -2049,21 +2136,27 @@ fn current_branch(cwd: &Path) -> Option<String> {
 // M7 path-prompt helpers
 // ============================================================
 
+/// Tab autocomplete result. The caller (the F4 prompt handler) reacts
+/// differently to each case — completing the buffer for `Completed`,
+/// stashing the candidate list for `Ambiguous`, leaving the buffer
+/// untouched and the list empty for `None`.
+enum AutocompleteResult {
+    /// Either exactly one match (full descend with trailing `/`) or
+    /// multiple matches whose LCP advanced past the user's prefix.
+    Completed(String),
+    /// Multiple matches but the LCP is already what the user typed —
+    /// we can't progress without more characters. The names are
+    /// sorted for stable display.
+    Ambiguous(Vec<String>),
+    /// Zero matches, unreadable directory, etc. No state change.
+    None,
+}
+
 /// Tab autocomplete for the F4 path prompt. Treats the buffer as a
 /// path; splits at the last `/` into a dir-part and a name-prefix;
 /// lists directories inside the dir-part that start with the prefix.
-///
-/// Behavior:
-///   - exactly one match → returns `dir/match/` (single trailing slash
-///     so the next Tab descends into that dir).
-///   - several matches → returns `dir/<longest common prefix>` so the
-///     user can keep typing.
-///   - zero matches or no progress → returns None; caller leaves the
-///     buffer untouched.
-///
-/// Note: we only consider *directories*. Files aren't valid cwds for
-/// a Claude session.
-fn autocomplete_path(buffer: &str) -> Option<String> {
+/// We only consider *directories*; files aren't valid cwds.
+fn autocomplete_path(buffer: &str) -> AutocompleteResult {
     // Split at the last slash. If there's no slash, treat the whole
     // buffer as a name-prefix against the current dir.
     let (dir_str, prefix) = match buffer.rfind('/') {
@@ -2076,34 +2169,39 @@ fn autocomplete_path(buffer: &str) -> Option<String> {
 
     // Collect matching directory names. `flatten` drops Err entries
     // (unreadable dirs); we treat those as "skip" rather than fail.
-    let entries: Vec<String> = std::fs::read_dir(&dir_path)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(&prefix) {
-                return None;
-            }
-            let is_dir = e
-                .metadata()
-                .ok()
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            is_dir.then_some(name)
-        })
-        .collect();
+    let entries: Vec<String> = match std::fs::read_dir(&dir_path) {
+        Ok(it) => it
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(&prefix) {
+                    return None;
+                }
+                let is_dir = e
+                    .metadata()
+                    .ok()
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                is_dir.then_some(name)
+            })
+            .collect(),
+        Err(_) => return AutocompleteResult::None,
+    };
 
     match entries.len() {
-        0 => None,
-        1 => Some(format!("{}{}/", dir_str, entries[0])),
+        0 => AutocompleteResult::None,
+        1 => AutocompleteResult::Completed(format!("{}{}/", dir_str, entries[0])),
         _ => {
             let lcp = longest_common_prefix(&entries);
-            // Only return if Tab made progress; otherwise let the user
-            // know (by no-op) that they need to type more to disambiguate.
             if lcp.len() > prefix.len() {
-                Some(format!("{}{}", dir_str, lcp))
+                AutocompleteResult::Completed(format!("{}{}", dir_str, lcp))
             } else {
-                None
+                // No progress possible — surface the candidate list so
+                // the user can see what they could type next instead
+                // of staring at an apparently-broken Tab.
+                let mut sorted = entries;
+                sorted.sort();
+                AutocompleteResult::Ambiguous(sorted)
             }
         }
     }
