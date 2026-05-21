@@ -34,7 +34,7 @@ A TUI multiplexer for orchestrating multiple Claude Code sessions, with surround
   - [x] **Match-list on ambiguous Tab.** When F4 Tab can't advance past the shared prefix, the modal expands to list the matching dirs (capped at 8, "…and N more" overflow). List clears on any subsequent edit since it'd otherwise show stale candidates.
   - [ ] **Toast on env activation hiccup.** Loud feedback if `OVERSAIGHT_AUX_PORTS` parsing fails (currently silent — bad value just disables the probe).
   - [ ] **Configurable timings.** Expose the 150ms idle gate and 25ms tick via env vars (`OVERSAIGHT_AUTO_FOCUS_MS`, `OVERSAIGHT_TICK_MS`) so they can be tuned without rebuilds.
-  - [ ] **Dev runner stdio via PTY.** Current `Stdio::piped`→file redirection means short-lived runner crashes lose their output to stdio buffering. Spawning through a PTY makes the runner's stdout line-buffered and surfaces fast-fail diagnostics. (Hit during escolita troubleshooting — 0-byte log file when Foreman crashed inside ~50ms.)
+  - [x] **Dev runner stdio via PTY.** Dev runners now spawn through a portable-pty PTY (200x24) so the child's stdio is line-buffered. A reader thread tees the master into the log file with `flush()` per chunk, so a fast-fail Foreman crash (the escolita 0-byte log case) now leaves usable diagnostic bytes on disk. portable-pty's `setsid` also gives us the pgid we need for the existing kill-tree logic.
 
 ### Obsolete (kept for trace-ability)
 - ~~**Dead-resume detection.**~~ Was for stale `claude --resume <id>` at startup. Auto-restore was disabled (`M7: drop auto-restore of saved layout on startup`); we no longer pass `--resume` so a stale id can't fire.

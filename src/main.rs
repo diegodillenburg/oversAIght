@@ -246,14 +246,15 @@ impl Session {
 // ============================================================
 
 /// A running dev stack (Foreman / `bin/dev` / `npm run dev` / etc.) for
-/// one session. We own the `Child` so `try_wait()` works on each tick;
-/// since we spawned with `process_group(0)`, the child is the leader of
-/// its own process group, and we kill the *whole tree* via the libc
-/// `kill(-pgid, SIGTERM)` trick (negative pid = process group).
+/// one session. Spawned through a real PTY (via portable-pty) so the
+/// runner's stdio is line-buffered — short-lived crashes flush their
+/// output to the log immediately instead of getting eaten by libc's
+/// 4KB block-buffered file mode. portable-pty uses setsid internally
+/// so the child is its own session leader and `process_id()` doubles
+/// as the pgid for our `kill(-pgid, SIGTERM)` shutdown.
 struct DevRun {
-    /// Owned child handle. `child.id()` is the pgid (we set
-    /// `process_group(0)`).
-    child: std::process::Child,
+    /// Owned child handle. `process_id()` is the pgid.
+    child: Box<dyn portable_pty::Child + Send + Sync>,
     /// TCP port we allocated for this stack (passed as `PORT` env).
     port: u16,
     /// Display label for the status bar / log message — e.g. "bin/dev",
@@ -261,19 +262,25 @@ struct DevRun {
     #[allow(dead_code)]
     label: String,
     /// Where the runner's stdout + stderr are tee'd to. Stored so a
-    /// future sidebar redesign can surface it for `tail -f`; not yet
-    /// rendered anywhere.
-    #[allow(dead_code)]
+    /// future sidebar redesign can surface it for `tail -f`; also
+    /// surfaced in crash toasts.
     log_path: PathBuf,
     /// `true` after `kill_dev` so `check_dev_exits` can tell a
     /// user-triggered SIGTERM apart from a runner that crashed on its
     /// own. We only toast for the crash path.
     killed_by_user: bool,
+    /// PTY master handle. We don't write to it (the dev runner has no
+    /// stdin we care about), but holding it keeps the PTY alive while
+    /// the reader thread is consuming output.
+    #[allow(dead_code)]
+    master: Box<dyn MasterPty + Send>,
 }
 
 impl DevRun {
-    fn pgid(&self) -> i32 {
-        self.child.id() as i32
+    /// pgid for `libc::kill(-pgid, …)`. `None` if the OS lost track
+    /// of the child (rare; defensive handling at the call site).
+    fn pgid(&self) -> Option<i32> {
+        self.child.process_id().map(|p| p as i32)
     }
 }
 
@@ -884,39 +891,67 @@ impl App {
             "/tmp/oversaight-{}-dev.log",
             self.sessions[idx].uuid
         ));
-        let log_file = std::fs::File::create(&log_path)?;
-        // Clone the file handle so stdout and stderr can each own one;
-        // closing one doesn't close the other (separate FDs at OS level).
-        let log_file_err = log_file.try_clone()?;
 
-        // `process_group(0)` puts the child in a *new* process group
-        // with pgid == its own pid. That's exactly what we need to
-        // kill -- the whole Foreman tree later (via libc::kill on
-        // -pgid). Spawned detached: stdin null, stdout/stderr to log.
-        use std::os::unix::process::CommandExt;
-        let mut cmd = std::process::Command::new(&argv[0]);
-        if argv.len() > 1 {
-            cmd.args(&argv[1..]);
+        // Spawn through a PTY rather than redirecting stdout/stderr to
+        // a file directly. The why: libc's stdio is fully buffered
+        // (4KB blocks) when the FD isn't a TTY, so a runner that
+        // crashes within ~50ms loses every byte of output it produced.
+        // Wiring a PTY in flips the runner to line-buffered output;
+        // we tee that into the log file with an explicit flush per
+        // chunk so `tail -f` reflects reality.
+        let pty_size = PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pty = native_pty_system().openpty(pty_size)?;
+
+        let mut cmd = CommandBuilder::new(&argv[0]);
+        for arg in argv.iter().skip(1) {
+            cmd.arg(arg);
         }
-        cmd.current_dir(&cwd);
+        cmd.cwd(&cwd);
         cmd.env("PORT", port.to_string());
         // Useful for apps with multiple ports in Procfile.dev (Sidekiq
         // dashboards, log agents, etc.) — define them as
         // `BASE_PORT + ${PORT_OFFSET:-0}` and parallel runs no longer
         // collide. PORT itself is also `3000 + offset`.
         cmd.env("PORT_OFFSET", port.saturating_sub(3000).to_string());
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(log_file);
-        cmd.stderr(log_file_err);
-        cmd.process_group(0);
+        // Same TMUX strip as Session::spawn — keep the runner unaware
+        // of any tmux ancestor.
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
 
-        let child = cmd.spawn()?;
+        let child = pty.slave.spawn_command(cmd)?;
+        drop(pty.slave);
+
+        // Tee PTY master → log file, flushing each chunk so a fast-fail
+        // crash leaves usable bytes on disk.
+        let mut reader = pty.master.try_clone_reader()?;
+        let log_file = std::fs::File::create(&log_path)?;
+        let mut writer = std::io::BufWriter::new(log_file);
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = writer.write_all(&buf[..n]);
+                        let _ = writer.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
         self.sessions[idx].dev = Some(DevRun {
             child,
             port,
             label: label.clone(),
             log_path,
             killed_by_user: false,
+            master: pty.master,
         });
 
         // Fire-and-forget browser open. If it fails (e.g. headless WSL
@@ -930,17 +965,18 @@ impl App {
     /// next tick's `check_dev_exits` notices the exit and clears.
     fn kill_dev(&mut self, idx: usize) {
         if let Some(dev) = self.sessions[idx].dev.as_mut() {
-            let pgid = dev.pgid();
             // Mark *before* the kill: `check_dev_exits` reads this
             // when it sees the child reaped, and we don't want a race
             // where the process is reaped between SIGTERM and our
             // setting the flag.
             dev.killed_by_user = true;
-            // Negative pid = process group. `unsafe` because it's an
-            // FFI call; semantically safe — kill with our own child's
-            // pgid won't reach anyone else's process tree.
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
+            if let Some(pgid) = dev.pgid() {
+                // Negative pid = process group. `unsafe` because it's
+                // an FFI call; semantically safe — kill with our own
+                // child's pgid won't reach anyone else's process tree.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
             }
         }
     }
@@ -1284,9 +1320,10 @@ impl App {
         // here so we touch s.dev directly rather than going through
         // kill_dev (which expects a session index).
         if let Some(dev) = s.dev.as_ref() {
-            let pgid = dev.pgid();
-            unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
+            if let Some(pgid) = dev.pgid() {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
             }
         }
         let _ = s.child.kill();
@@ -1815,9 +1852,10 @@ impl Drop for App {
         // to its children). They don't need a grace period.
         for s in &mut self.sessions {
             if let Some(dev) = s.dev.as_ref() {
-                let pgid = dev.pgid();
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
+                if let Some(pgid) = dev.pgid() {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGTERM);
+                    }
                 }
             }
         }
