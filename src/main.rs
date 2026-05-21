@@ -517,6 +517,11 @@ struct App {
     /// for the next keystroke before redrawing / draining events.
     /// Default 25ms; override with `OVERSAIGHT_TICK_MS`.
     tick_ms: u64,
+    /// Parsed `OVERSAIGHT_AUX_PORTS` bases. `find_free_port` probes
+    /// `base + offset` for each entry alongside the web port so an
+    /// external process holding e.g. log_agent's 9999 bumps us to
+    /// the next clean offset.
+    aux_ports: Vec<u16>,
 }
 
 impl App {
@@ -581,6 +586,23 @@ impl App {
         // past the current session count.
         let focused = last_focused.min(sessions.len().saturating_sub(1));
 
+        // Parse OVERSAIGHT_AUX_PORTS once at boot. Bad tokens surface
+        // as an initial toast so a typo doesn't quietly disable the
+        // collision probing the user thought they had on.
+        let aux_raw = std::env::var("OVERSAIGHT_AUX_PORTS").ok();
+        let (aux_ports, bad_tokens) = parse_aux_ports(aux_raw.as_deref());
+        let toast = if bad_tokens.is_empty() {
+            None
+        } else {
+            Some((
+                Instant::now(),
+                format!(
+                    "OVERSAIGHT_AUX_PORTS: ignored bad value(s): {}",
+                    bad_tokens.join(", ")
+                ),
+            ))
+        };
+
         Ok(Self {
             terminal,
             sessions,
@@ -592,11 +614,12 @@ impl App {
             hook_port,
             pending_kill: None,
             prompt: None,
-            toast: None,
+            toast,
             sidebar_maximized: false,
             pending_quit: None,
             auto_focus_ms: parse_ms_env("OVERSAIGHT_AUTO_FOCUS_MS", 150),
             tick_ms: parse_ms_env("OVERSAIGHT_TICK_MS", 25),
+            aux_ports,
         })
     }
 
@@ -859,15 +882,6 @@ impl App {
             .filter_map(|s| s.dev.as_ref().map(|d| d.port))
             .collect();
 
-        let aux_bases: Vec<u16> = std::env::var("OVERSAIGHT_AUX_PORTS")
-            .ok()
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|p| p.trim().parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-
         for port in 3000u16..=3999 {
             if used.contains(&port) {
                 continue;
@@ -875,7 +889,10 @@ impl App {
             let offset = port - 3000;
             // Every aux port at this offset must also be free —
             // otherwise the app's secondary services would collide.
-            let aux_clear = aux_bases.iter().all(|&base| {
+            // aux_ports was parsed once at App::new from
+            // OVERSAIGHT_AUX_PORTS; bad tokens surfaced as a toast
+            // then, so any entries here are valid u16s.
+            let aux_clear = self.aux_ports.iter().all(|&base| {
                 std::net::TcpListener::bind(("127.0.0.1", base + offset)).is_ok()
             });
             if !aux_clear {
@@ -2469,6 +2486,28 @@ fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     }
 }
 
+/// Parse the comma-separated `OVERSAIGHT_AUX_PORTS` value into the
+/// list of u16 bases. Returns (ports, bad_tokens) — bad tokens get
+/// surfaced in a startup toast rather than swallowed silently so a
+/// typo in the env doesn't quietly disable port-collision probing.
+fn parse_aux_ports(raw: Option<&str>) -> (Vec<u16>, Vec<String>) {
+    let mut ports = Vec::new();
+    let mut bad = Vec::new();
+    if let Some(s) = raw {
+        for token in s.split(',') {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match t.parse::<u16>() {
+                Ok(p) => ports.push(p),
+                Err(_) => bad.push(t.to_string()),
+            }
+        }
+    }
+    (ports, bad)
+}
+
 /// Parse a millisecond count from an optional string. Empty / garbage /
 /// `None` falls back to `default`. Floor at 1ms — a 0-timeout poll
 /// would peg CPU and a 0ms idle gate would auto-focus on every event.
@@ -2713,6 +2752,40 @@ mod tests {
         // F-keys aren't forwarded — empty bytes means "no-op forward".
         assert_eq!(key_to_bytes(&k(KeyCode::F(1))), Vec::<u8>::new());
         assert_eq!(key_to_bytes(&k(KeyCode::F(12))), Vec::<u8>::new());
+    }
+
+    // ---- parse_aux_ports ----
+
+    #[test]
+    fn aux_ports_none_or_empty() {
+        let (p, b) = parse_aux_ports(None);
+        assert!(p.is_empty() && b.is_empty());
+        let (p, b) = parse_aux_ports(Some(""));
+        assert!(p.is_empty() && b.is_empty());
+        // All-whitespace tokens are skipped.
+        let (p, b) = parse_aux_ports(Some(" , , "));
+        assert!(p.is_empty() && b.is_empty());
+    }
+
+    #[test]
+    fn aux_ports_valid() {
+        let (p, b) = parse_aux_ports(Some("9999"));
+        assert_eq!(p, vec![9999]);
+        assert!(b.is_empty());
+        let (p, b) = parse_aux_ports(Some(" 9999, 8888 ,7777"));
+        assert_eq!(p, vec![9999, 8888, 7777]);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn aux_ports_bad_tokens_surface() {
+        let (p, b) = parse_aux_ports(Some("9999,not-a-port,8888"));
+        assert_eq!(p, vec![9999, 8888]);
+        assert_eq!(b, vec!["not-a-port"]);
+        // Out-of-u16 range is also "bad".
+        let (p, b) = parse_aux_ports(Some("70000"));
+        assert!(p.is_empty());
+        assert_eq!(b, vec!["70000"]);
     }
 
     // ---- parse_ms ----
