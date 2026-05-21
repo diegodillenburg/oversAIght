@@ -118,6 +118,11 @@ struct Session {
     /// (either user-triggered via F5 toggle, or because the dev server
     /// crashed on its own).
     dev: Option<DevRun>,
+    /// M10: timestamp of the last Windows toast fired for this
+    /// session. Used as a per-session throttle so a chatty session
+    /// can't spam toasts (one toast per `OVERSAIGHT_NOTIFY_THROTTLE_SECS`
+    /// window). Other sessions still notify independently.
+    last_toast_at: Option<Instant>,
 }
 
 impl Session {
@@ -237,6 +242,7 @@ impl Session {
             claude_session_id: resume_id.map(|s| s.to_string()),
             worktree_name,
             dev: None,
+            last_toast_at: None,
         })
     }
 }
@@ -532,6 +538,11 @@ struct App {
     /// NeedsInput transition triggers a Windows toast. Default 30s;
     /// override with `OVERSAIGHT_NOTIFY_IDLE_SECS`.
     notify_idle_secs: u64,
+    /// Per-session toast throttle in seconds. One toast per session
+    /// per this window — even if the same session pings repeatedly.
+    /// Other sessions still notify independently. Default 30s;
+    /// override with `OVERSAIGHT_NOTIFY_THROTTLE_SECS`.
+    notify_throttle_secs: u64,
 }
 
 impl App {
@@ -639,6 +650,10 @@ impl App {
                     Ok("0") | Ok("false") | Ok("no") | Ok("off")
                 ),
             notify_idle_secs: std::env::var("OVERSAIGHT_NOTIFY_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(30),
+            notify_throttle_secs: std::env::var("OVERSAIGHT_NOTIFY_THROTTLE_SECS")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(30),
@@ -1550,20 +1565,34 @@ impl App {
         }
     }
 
-    /// M10: fire a Windows toast for `idx` if all gates pass: the
-    /// feature is enabled (WSL + not env-disabled) AND the user has
-    /// been idle past the configured threshold. The "idle" heuristic
-    /// stands in for "they're not at the terminal" — we don't have a
-    /// reliable way from WSL to know which Windows window has focus
-    /// without an expensive PowerShell round-trip per check.
-    fn maybe_notify_windows(&self, idx: usize) {
+    /// M10: fire a Windows toast for `idx` if every gate passes:
+    ///   1. Feature enabled (WSL + not env-disabled).
+    ///   2. User idle past `notify_idle_secs` (cheap pre-filter).
+    ///   3. This session hasn't toasted in the last
+    ///      `notify_throttle_secs` (prevents spam from a chatty session
+    ///      without affecting other sessions).
+    ///   4. PowerShell's own foreground-window check confirms the
+    ///      user isn't actively in a terminal (see `windows_toast`).
+    ///
+    /// The throttle timestamp updates optimistically — we set it even
+    /// when the PS-side foreground check ends up suppressing the toast.
+    /// That's a tolerable false-throttle: the user still sees the
+    /// in-app sidebar ping.
+    fn maybe_notify_windows(&mut self, idx: usize) {
         if !self.notify_enabled {
             return;
         }
         if self.last_input_at.elapsed() < Duration::from_secs(self.notify_idle_secs) {
             return;
         }
-        let name = &self.sessions[idx].name;
+        let throttle = Duration::from_secs(self.notify_throttle_secs);
+        if let Some(prev) = self.sessions[idx].last_toast_at {
+            if prev.elapsed() < throttle {
+                return;
+            }
+        }
+        let name = self.sessions[idx].name.clone();
+        self.sessions[idx].last_toast_at = Some(Instant::now());
         windows_toast("oversaight", &format!("{} needs your attention", name));
     }
 
