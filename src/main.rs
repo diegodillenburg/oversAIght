@@ -2521,27 +2521,37 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Fire a native Windows toast notification by shelling out to
-/// `powershell.exe` (always present on a WSL host). Fire-and-forget:
-/// we spawn detached, redirect both stdio streams to /dev/null, and
-/// never wait. A failure (no powershell, WinRT missing) leaves the
-/// caller none the wiser — by design, notifications shouldn't block
-/// or error the foreground loop.
+/// `powershell.exe`. Fire-and-forget — spawned detached with all
+/// stdio to /dev/null, never waited on. Two improvements over the
+/// naive version:
 ///
-/// The WinRT route (no BurntToast / wsl-notify-send dependency) keeps
-/// users from having to install anything Windows-side beyond what
-/// ships with Windows 10/11.
+///   1. Foreground-window guard. We P/Invoke `GetForegroundWindow` +
+///      `GetWindowThreadProcessId` from PowerShell, look up the owning
+///      process name, and exit the script silently if it matches a
+///      known terminal (WindowsTerminal, wt, cmd, powershell, pwsh,
+///      wsl, wslhost). The caller's idle gate is a cheap pre-filter;
+///      this is the accurate "is the user actually at the terminal?"
+///      check. Combined cost: one powershell spawn per attempt.
+///
+///   2. WinRT toast. The standard route, no BurntToast / wsl-notify-send
+///      dependency — works on a stock Windows 10/11.
 fn windows_toast(title: &str, body: &str) {
     let xml = format!(
         "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
         xml_escape(title),
         xml_escape(body)
     );
-    // Single-line PS so we don't have to wrestle with newline-sensitive
-    // here-strings inside a Rust format!. XML is wrapped in single
-    // quotes — `xml_escape` already turned any literal `'` into
-    // `&apos;` so the quoting can't break.
+    // One PS line: `{{` and `}}` are format!'s escapes for literal
+    // `{` and `}`. The C# block (`public class W {{ … }}`) and the
+    // `if (…) {{ exit }}` both need them; `{}` is the XML placeholder.
     let ps = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null; \
+        "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W {{ [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); }}'; \
+         $fgPid = 0; \
+         [W]::GetWindowThreadProcessId([W]::GetForegroundWindow(), [ref]$fgPid) | Out-Null; \
+         $proc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue; \
+         $terms = @('WindowsTerminal','wt','cmd','powershell','pwsh','wsl','wslhost'); \
+         if ($proc -and ($terms -contains $proc.ProcessName)) {{ exit }}; \
+         [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null; \
          $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
          $xml.LoadXml('{}'); \
          $t = [Windows.UI.Notifications.ToastNotification]::new($xml); \
