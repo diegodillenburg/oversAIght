@@ -535,8 +535,11 @@ struct App {
     /// disable with `OVERSAIGHT_NOTIFY=0`.
     notify_enabled: bool,
     /// How long the user must be idle (no keystrokes) before a
-    /// NeedsInput transition triggers a Windows toast. Default 30s;
-    /// override with `OVERSAIGHT_NOTIFY_IDLE_SECS`.
+    /// NeedsInput transition triggers a Windows toast. Default 5s;
+    /// override with `OVERSAIGHT_NOTIFY_IDLE_SECS`. The PowerShell
+    /// script's foreground-window check is the real "are they here?"
+    /// gate; this just keeps us from spawning powershell while the
+    /// user is actively typing.
     notify_idle_secs: u64,
     /// Per-session toast throttle in seconds. One toast per session
     /// per this window — even if the same session pings repeatedly.
@@ -652,7 +655,7 @@ impl App {
             notify_idle_secs: std::env::var("OVERSAIGHT_NOTIFY_IDLE_SECS")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(30),
+                .unwrap_or(5),
             notify_throttle_secs: std::env::var("OVERSAIGHT_NOTIFY_THROTTLE_SECS")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
@@ -1574,25 +1577,28 @@ impl App {
     ///   4. PowerShell's own foreground-window check confirms the
     ///      user isn't actively in a terminal (see `windows_toast`).
     ///
+    /// The decision logic for gates 1-3 is factored into the pure
+    /// `should_notify` so it's unit-testable; gate 4 is inside the
+    /// PS script we spawn.
+    ///
     /// The throttle timestamp updates optimistically — we set it even
     /// when the PS-side foreground check ends up suppressing the toast.
     /// That's a tolerable false-throttle: the user still sees the
     /// in-app sidebar ping.
     fn maybe_notify_windows(&mut self, idx: usize) {
-        if !self.notify_enabled {
+        let now = Instant::now();
+        if !should_notify(
+            self.notify_enabled,
+            self.last_input_at,
+            self.notify_idle_secs,
+            self.sessions[idx].last_toast_at,
+            self.notify_throttle_secs,
+            now,
+        ) {
             return;
-        }
-        if self.last_input_at.elapsed() < Duration::from_secs(self.notify_idle_secs) {
-            return;
-        }
-        let throttle = Duration::from_secs(self.notify_throttle_secs);
-        if let Some(prev) = self.sessions[idx].last_toast_at {
-            if prev.elapsed() < throttle {
-                return;
-            }
         }
         let name = self.sessions[idx].name.clone();
-        self.sessions[idx].last_toast_at = Some(Instant::now());
+        self.sessions[idx].last_toast_at = Some(now);
         windows_toast("oversaight", &format!("{} needs your attention", name));
     }
 
@@ -2531,6 +2537,40 @@ fn detect_runner(cwd: &Path) -> Option<(Vec<String>, String)> {
     None
 }
 
+/// Pure decision: should we fire a Windows toast right now? Takes
+/// `now` as a parameter (vs `Instant::now()`-ing inside) so tests
+/// can drive specific scenarios deterministically. Returns true only
+/// when *every* gate passes:
+///
+///   - `enabled`        — notify_enabled (WSL + not env-disabled).
+///   - idle-gate        — `now - last_input_at >= idle_secs`.
+///   - throttle-gate    — `last_toast_at` is None, or
+///                        `now - last_toast_at >= throttle_secs`.
+///
+/// Caller still has to gate on the PS-side foreground-window check
+/// (which lives inside the toast script itself).
+fn should_notify(
+    enabled: bool,
+    last_input_at: Instant,
+    idle_secs: u64,
+    last_toast_at: Option<Instant>,
+    throttle_secs: u64,
+    now: Instant,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if now.duration_since(last_input_at) < Duration::from_secs(idle_secs) {
+        return false;
+    }
+    if let Some(prev) = last_toast_at {
+        if now.duration_since(prev) < Duration::from_secs(throttle_secs) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Escape `&<>"'` for XML attribute/text contexts. We only ever feed
 /// `windows_toast` short strings (session names, fixed labels), so a
 /// hand-rolled escape is faster and dep-free vs pulling in an XML lib.
@@ -2982,4 +3022,88 @@ mod tests {
             "&lt;a href=&quot;x&quot;&gt;it&apos;s &amp; &apos;fine&apos;&lt;/a&gt;"
         );
     }
+
+    // ---- should_notify ----
+
+    fn t_secs_ago(now: Instant, n: u64) -> Instant {
+        now - Duration::from_secs(n)
+    }
+
+    #[test]
+    fn should_notify_all_gates_open() {
+        let now = Instant::now();
+        // 60s of idle, no prior toast, 30s idle threshold, 30s throttle.
+        assert!(should_notify(true, t_secs_ago(now, 60), 30, None, 30, now));
+    }
+
+    #[test]
+    fn should_notify_blocked_when_disabled() {
+        let now = Instant::now();
+        assert!(!should_notify(
+            false,
+            t_secs_ago(now, 60),
+            30,
+            None,
+            30,
+            now
+        ));
+    }
+
+    #[test]
+    fn should_notify_blocked_by_idle_gate() {
+        let now = Instant::now();
+        // Idle 10s < threshold 30s.
+        assert!(!should_notify(
+            true,
+            t_secs_ago(now, 10),
+            30,
+            None,
+            30,
+            now
+        ));
+    }
+
+    #[test]
+    fn should_notify_blocked_by_throttle() {
+        let now = Instant::now();
+        // Idle ok, but last toast was 5s ago and throttle is 30s.
+        assert!(!should_notify(
+            true,
+            t_secs_ago(now, 60),
+            30,
+            Some(t_secs_ago(now, 5)),
+            30,
+            now
+        ));
+    }
+
+    #[test]
+    fn should_notify_passes_after_throttle_window() {
+        let now = Instant::now();
+        // Last toast 60s ago > 30s throttle.
+        assert!(should_notify(
+            true,
+            t_secs_ago(now, 120),
+            30,
+            Some(t_secs_ago(now, 60)),
+            30,
+            now
+        ));
+    }
+
+    #[test]
+    fn should_notify_no_prior_toast_bypasses_throttle() {
+        let now = Instant::now();
+        // last_toast_at = None means no throttle to enforce.
+        assert!(should_notify(
+            true,
+            t_secs_ago(now, 60),
+            30,
+            None,
+            // Even with a comically large throttle, None bypasses.
+            3600,
+            now
+        ));
+    }
+
 }
