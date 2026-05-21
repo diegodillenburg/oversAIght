@@ -140,3 +140,44 @@ fn parse_session_query(request_line: &str) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_session_query_extracts_id() {
+        assert_eq!(
+            parse_session_query("POST /event?session=s1 HTTP/1.1\r\n"),
+            Some("s1".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_session_query_handles_extra_params() {
+        // Multiple kvs; session may not be first.
+        assert_eq!(
+            parse_session_query("POST /event?foo=1&session=s2&bar=baz HTTP/1.1"),
+            Some("s2".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_session_query_missing_returns_none() {
+        // No query string at all.
+        assert_eq!(parse_session_query("POST /event HTTP/1.1"), None);
+        // Query present but no session= key.
+        assert_eq!(parse_session_query("POST /event?foo=bar HTTP/1.1"), None);
+        // Garbage line.
+        assert_eq!(parse_session_query(""), None);
+        assert_eq!(parse_session_query("not-a-real-request-line"), None);
+    }
+
+    #[test]
+    fn strip_header_is_case_insensitive() {
+        assert_eq!(strip_header("Content-Length: 42\r\n", "content-length"), Some(" 42\r\n"));
+        assert_eq!(strip_header("content-length: 42", "content-length"), Some(" 42"));
+        assert_eq!(strip_header("X-Other: 1", "content-length"), None);
+        assert_eq!(strip_header("malformed", "content-length"), None);
+    }
+}

@@ -2316,3 +2316,174 @@ fn main() -> Result<()> {
     // exit path — including panics. No explicit cleanup() needed.
     app.run()
 }
+
+// ============================================================
+// Tests
+// ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    // ---- sanitize_worktree_name ----
+
+    #[test]
+    fn sanitize_passthrough_for_clean_names() {
+        assert_eq!(sanitize_worktree_name("feature-x"), "feature-x");
+        assert_eq!(sanitize_worktree_name("v1.2.3"), "v1.2.3");
+        assert_eq!(sanitize_worktree_name("snake_case"), "snake_case");
+        assert_eq!(sanitize_worktree_name("ABC123"), "ABC123");
+    }
+
+    #[test]
+    fn sanitize_replaces_unsafe_with_dash() {
+        assert_eq!(sanitize_worktree_name("foo bar"), "foo-bar");
+        assert_eq!(sanitize_worktree_name("foo/bar"), "foo-bar");
+        assert_eq!(sanitize_worktree_name("foo@bar!baz"), "foo-bar-baz");
+    }
+
+    #[test]
+    fn sanitize_collapses_runs_and_trims() {
+        // Consecutive unsafe chars compress to one dash.
+        assert_eq!(sanitize_worktree_name("foo   bar"), "foo-bar");
+        // Leading/trailing dashes are stripped.
+        assert_eq!(sanitize_worktree_name("---abc---"), "abc");
+        assert_eq!(sanitize_worktree_name("///x///"), "x");
+    }
+
+    #[test]
+    fn sanitize_empty_falls_back_to_session() {
+        assert_eq!(sanitize_worktree_name(""), "session");
+        // Pure unsafe input also collapses to nothing → fallback.
+        assert_eq!(sanitize_worktree_name("///"), "session");
+        assert_eq!(sanitize_worktree_name("   "), "session");
+    }
+
+    // ---- longest_common_prefix ----
+
+    #[test]
+    fn lcp_basic() {
+        let a = vec!["foo".to_string(), "foobar".to_string()];
+        assert_eq!(longest_common_prefix(&a), "foo");
+        let b = vec!["abc".to_string(), "abd".to_string()];
+        assert_eq!(longest_common_prefix(&b), "ab");
+    }
+
+    #[test]
+    fn lcp_no_common_returns_empty() {
+        let v = vec!["foo".to_string(), "bar".to_string()];
+        assert_eq!(longest_common_prefix(&v), "");
+    }
+
+    #[test]
+    fn lcp_empty_slice_returns_empty() {
+        let v: Vec<String> = vec![];
+        assert_eq!(longest_common_prefix(&v), "");
+    }
+
+    #[test]
+    fn lcp_single_returns_self() {
+        let v = vec!["only".to_string()];
+        assert_eq!(longest_common_prefix(&v), "only");
+    }
+
+    // ---- prev_char_boundary / next_char_boundary ----
+
+    #[test]
+    fn char_boundary_ascii() {
+        assert_eq!(prev_char_boundary("hello", 3), 2);
+        assert_eq!(next_char_boundary("hello", 2), 3);
+    }
+
+    #[test]
+    fn char_boundary_edges() {
+        // At-or-past either end clamps.
+        assert_eq!(prev_char_boundary("abc", 0), 0);
+        assert_eq!(next_char_boundary("abc", 3), 3);
+        assert_eq!(next_char_boundary("abc", 99), 3);
+    }
+
+    #[test]
+    fn char_boundary_utf8() {
+        // 'é' is 2 bytes in UTF-8 (0xC3 0xA9). "héllo" = h(1) é(2) l l o.
+        let s = "héllo";
+        // From position 1 (start of 'é'), next boundary should jump past
+        // the 2-byte char to position 3 (start of first 'l').
+        assert_eq!(next_char_boundary(s, 1), 3);
+        // Going back from position 3 lands at the start of 'é'.
+        assert_eq!(prev_char_boundary(s, 3), 1);
+    }
+
+    // ---- prev_word_boundary ----
+
+    #[test]
+    fn prev_word_boundary_path_segment() {
+        // Stepping back past one segment.
+        assert_eq!(prev_word_boundary("/home/foo/bar", 13), 10);
+        // Trailing slash: word-kill removes the segment including
+        // the slash, landing at the start of "foo/".
+        assert_eq!(prev_word_boundary("/home/foo/", 10), 6);
+    }
+
+    #[test]
+    fn prev_word_boundary_no_slash() {
+        assert_eq!(prev_word_boundary("foo", 3), 0);
+        assert_eq!(prev_word_boundary("", 0), 0);
+    }
+
+    // ---- key_to_bytes ----
+
+    fn k(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    fn k_mod(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn key_to_bytes_enter_and_tab() {
+        assert_eq!(key_to_bytes(&k(KeyCode::Enter)), vec![b'\r']);
+        assert_eq!(key_to_bytes(&k(KeyCode::Tab)), vec![b'\t']);
+        assert_eq!(key_to_bytes(&k(KeyCode::BackTab)), b"\x1b[Z".to_vec());
+    }
+
+    #[test]
+    fn key_to_bytes_arrows() {
+        assert_eq!(key_to_bytes(&k(KeyCode::Up)), b"\x1b[A".to_vec());
+        assert_eq!(key_to_bytes(&k(KeyCode::Down)), b"\x1b[B".to_vec());
+        assert_eq!(key_to_bytes(&k(KeyCode::Right)), b"\x1b[C".to_vec());
+        assert_eq!(key_to_bytes(&k(KeyCode::Left)), b"\x1b[D".to_vec());
+    }
+
+    #[test]
+    fn key_to_bytes_plain_char() {
+        assert_eq!(key_to_bytes(&k(KeyCode::Char('a'))), vec![b'a']);
+        assert_eq!(key_to_bytes(&k(KeyCode::Char('Z'))), vec![b'Z']);
+    }
+
+    #[test]
+    fn key_to_bytes_ctrl_letter() {
+        // Ctrl-A → 0x01, Ctrl-Z → 0x1A.
+        assert_eq!(
+            key_to_bytes(&k_mod(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            vec![0x01]
+        );
+        assert_eq!(
+            key_to_bytes(&k_mod(KeyCode::Char('z'), KeyModifiers::CONTROL)),
+            vec![0x1A]
+        );
+        // Case shouldn't matter — Ctrl-A == Ctrl-a.
+        assert_eq!(
+            key_to_bytes(&k_mod(KeyCode::Char('A'), KeyModifiers::CONTROL)),
+            vec![0x01]
+        );
+    }
+
+    #[test]
+    fn key_to_bytes_unhandled_returns_empty() {
+        // F-keys aren't forwarded — empty bytes means "no-op forward".
+        assert_eq!(key_to_bytes(&k(KeyCode::F(1))), Vec::<u8>::new());
+        assert_eq!(key_to_bytes(&k(KeyCode::F(12))), Vec::<u8>::new());
+    }
+}
