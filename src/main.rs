@@ -522,6 +522,16 @@ struct App {
     /// external process holding e.g. log_agent's 9999 bumps us to
     /// the next clean offset.
     aux_ports: Vec<u16>,
+
+    // -- M10 Windows toast on attention --
+    /// Whether to fire Windows toasts when a session transitions to
+    /// NeedsInput and the user has been idle. True on WSL by default;
+    /// disable with `OVERSAIGHT_NOTIFY=0`.
+    notify_enabled: bool,
+    /// How long the user must be idle (no keystrokes) before a
+    /// NeedsInput transition triggers a Windows toast. Default 30s;
+    /// override with `OVERSAIGHT_NOTIFY_IDLE_SECS`.
+    notify_idle_secs: u64,
 }
 
 impl App {
@@ -620,6 +630,18 @@ impl App {
             auto_focus_ms: parse_ms_env("OVERSAIGHT_AUTO_FOCUS_MS", 150),
             tick_ms: parse_ms_env("OVERSAIGHT_TICK_MS", 25),
             aux_ports,
+            // Windows toasts: enabled if we look like we're on WSL
+            // *and* the user didn't disable via OVERSAIGHT_NOTIFY.
+            // `WSL_DISTRO_NAME` is set by WSL2 on every shell session.
+            notify_enabled: std::env::var("WSL_DISTRO_NAME").is_ok()
+                && !matches!(
+                    std::env::var("OVERSAIGHT_NOTIFY").as_deref(),
+                    Ok("0") | Ok("false") | Ok("no") | Ok("off")
+                ),
+            notify_idle_secs: std::env::var("OVERSAIGHT_NOTIFY_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(30),
         })
     }
 
@@ -1497,6 +1519,17 @@ impl App {
                     self.save_state();
                 }
             }
+
+            // M10: Windows toast on TRANSITION to NeedsInput. The
+            // transition guard means a session that's already
+            // NeedsInput and gets another Notification (rare but
+            // possible) doesn't re-fire the toast — one toast per
+            // pause cycle.
+            let entered_needs_input = matches!(new_status, sidebar::Status::NeedsInput)
+                && !matches!(prev, sidebar::Status::NeedsInput);
+            if entered_needs_input {
+                self.maybe_notify_windows(idx);
+            }
             // Only flag a ping if the user *isn't* already looking at
             // this session — otherwise the marker would be visual noise.
             if idx != self.focused {
@@ -1515,6 +1548,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// M10: fire a Windows toast for `idx` if all gates pass: the
+    /// feature is enabled (WSL + not env-disabled) AND the user has
+    /// been idle past the configured threshold. The "idle" heuristic
+    /// stands in for "they're not at the terminal" — we don't have a
+    /// reliable way from WSL to know which Windows window has focus
+    /// without an expensive PowerShell round-trip per check.
+    fn maybe_notify_windows(&self, idx: usize) {
+        if !self.notify_enabled {
+            return;
+        }
+        if self.last_input_at.elapsed() < Duration::from_secs(self.notify_idle_secs) {
+            return;
+        }
+        let name = &self.sessions[idx].name;
+        windows_toast("oversaight", &format!("{} needs your attention", name));
     }
 
     /// M4 core: if the user has been idle for >300ms and there's a
@@ -2452,6 +2502,60 @@ fn detect_runner(cwd: &Path) -> Option<(Vec<String>, String)> {
     None
 }
 
+/// Escape `&<>"'` for XML attribute/text contexts. We only ever feed
+/// `windows_toast` short strings (session names, fixed labels), so a
+/// hand-rolled escape is faster and dep-free vs pulling in an XML lib.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fire a native Windows toast notification by shelling out to
+/// `powershell.exe` (always present on a WSL host). Fire-and-forget:
+/// we spawn detached, redirect both stdio streams to /dev/null, and
+/// never wait. A failure (no powershell, WinRT missing) leaves the
+/// caller none the wiser — by design, notifications shouldn't block
+/// or error the foreground loop.
+///
+/// The WinRT route (no BurntToast / wsl-notify-send dependency) keeps
+/// users from having to install anything Windows-side beyond what
+/// ships with Windows 10/11.
+fn windows_toast(title: &str, body: &str) {
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{}</text><text id=\"2\">{}</text></binding></visual></toast>",
+        xml_escape(title),
+        xml_escape(body)
+    );
+    // Single-line PS so we don't have to wrestle with newline-sensitive
+    // here-strings inside a Rust format!. XML is wrapped in single
+    // quotes — `xml_escape` already turned any literal `'` into
+    // `&apos;` so the quoting can't break.
+    let ps = format!(
+        "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('{}'); \
+         $t = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('oversaight').Show($t)",
+        xml
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Best-effort "open this URL in the user's browser" — tries `wslview`
 /// (WSL via the wslu package) then `xdg-open`. Spawned detached; if
 /// neither exists we silently do nothing and the user can still copy
@@ -2814,5 +2918,29 @@ mod tests {
     fn parse_ms_floors_at_one() {
         // 0 would peg CPU on the poll loop / auto-focus every event.
         assert_eq!(parse_ms(Some("0"), 25), 1);
+    }
+
+    // ---- xml_escape ----
+
+    #[test]
+    fn xml_escape_passes_through_safe() {
+        assert_eq!(xml_escape("hello world"), "hello world");
+        assert_eq!(xml_escape("session-1"), "session-1");
+    }
+
+    #[test]
+    fn xml_escape_handles_specials() {
+        assert_eq!(xml_escape("a & b"), "a &amp; b");
+        assert_eq!(xml_escape("<tag>"), "&lt;tag&gt;");
+        assert_eq!(xml_escape(r#"he said "hi""#), "he said &quot;hi&quot;");
+        assert_eq!(xml_escape("it's"), "it&apos;s");
+    }
+
+    #[test]
+    fn xml_escape_multiple() {
+        assert_eq!(
+            xml_escape("<a href=\"x\">it's & 'fine'</a>"),
+            "&lt;a href=&quot;x&quot;&gt;it&apos;s &amp; &apos;fine&apos;&lt;/a&gt;"
+        );
     }
 }
